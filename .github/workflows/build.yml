@@ -16,12 +16,13 @@ jobs:
           cat > project.yml <<'FIN'
           name: FloDNS
           options:
+            developmentLanguage: fr
             deploymentTarget:
               iOS: "26.0"
           settings:
             base:
               SWIFT_VERSION: "5.0"
-              MARKETING_VERSION: "0.3.2"
+              MARKETING_VERSION: "0.4.1"
               CURRENT_PROJECT_VERSION: "1"
               TARGETED_DEVICE_FAMILY: "1"
               SWIFT_OBJC_BRIDGING_HEADER: Engine/Bridge.h
@@ -51,6 +52,7 @@ jobs:
                   CFBundleVersion: $(CURRENT_PROJECT_VERSION)
                   FloEngineVersion: $(FLO_ENGINE)
                   UILaunchScreen: {}
+                  NSFaceIDUsageDescription: Verrouiller le journal, les filtres et les réglages de FloDNS.
                   UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
             Tunnel:
               type: app-extension
@@ -85,7 +87,7 @@ jobs:
 
           @main
           struct FloDNSApp: App {
-              @State private var store = Store()
+              @State private var store = Store.shared
 
               var body: some Scene {
                   WindowGroup {
@@ -107,17 +109,375 @@ jobs:
                       Tab("État", systemImage: "waveform.path.ecg") { StatusView() }
                       Tab("Serveurs", systemImage: "server.rack") { ServersView() }
                       Tab("Règles", systemImage: "arrow.triangle.branch") { RulesView() }
-                      Tab("Filtres", systemImage: "line.3.horizontal.decrease.circle") { FiltersView() }
-                      Tab("Journal", systemImage: "list.bullet") { JournalView() }
+                      Tab("Filtres", systemImage: "line.3.horizontal.decrease.circle") { Locked { FiltersView() } }
+                      Tab("Journal", systemImage: "list.bullet") { Locked { JournalView() } }
                   }
                   .tabBarMinimizeBehavior(.onScrollDown)
                   .onChange(of: store.settings) { store.settingsChanged() }
+                  .onChange(of: phase) {
+                      if phase == .background { store.relock() }
+                  }
                   .task(id: phase) {
                       if phase == .active { await store.poll() }
                   }
               }
           }
           FIN
+          cat > App/Intents.swift <<'FIN'
+          import AppIntents
+
+          private struct Problem: Error, CustomLocalizedStringResourceConvertible {
+              let message: String
+              var localizedStringResource: LocalizedStringResource { "\(message)" }
+          }
+
+          @MainActor
+          private func setProtection(_ on: Bool) async throws {
+              let store = Store.shared
+              await store.ready()
+              await store.toggle(on)
+              if let message = store.error { throw Problem(message: message) }
+          }
+
+          @MainActor
+          private func setPause(minutes: Int) async throws {
+              let store = Store.shared
+              await store.ready()
+              guard await store.pauseFilters(minutes: minutes) else {
+                  throw Problem(message: "FloDNS n'est pas actif en ce moment.")
+              }
+          }
+
+          struct StartIntent: AppIntent {
+              static let title: LocalizedStringResource = "Activer la protection"
+              static let description = IntentDescription("Active FloDNS avec les réglages enregistrés.")
+
+              @MainActor
+              func perform() async throws -> some IntentResult & ProvidesDialog {
+                  try await setProtection(true)
+                  return .result(dialog: "FloDNS est activé.")
+              }
+          }
+
+          struct StopIntent: AppIntent {
+              static let title: LocalizedStringResource = "Arrêter la protection"
+              static let description = IntentDescription("Arrête FloDNS. L'iPhone reprend le DNS du réseau.")
+
+              @MainActor
+              func perform() async throws -> some IntentResult & ProvidesDialog {
+                  try await setProtection(false)
+                  return .result(dialog: "FloDNS est arrêté.")
+              }
+          }
+
+          enum PauseDuration: String, AppEnum {
+              case five, thirty, sixty
+
+              static let typeDisplayRepresentation: TypeDisplayRepresentation = "Durée"
+              static let caseDisplayRepresentations: [PauseDuration: DisplayRepresentation] = [
+                  .five: "5 minutes",
+                  .thirty: "30 minutes",
+                  .sixty: "1 heure",
+              ]
+
+              var minutes: Int {
+                  switch self {
+                  case .five: 5
+                  case .thirty: 30
+                  case .sixty: 60
+                  }
+              }
+          }
+
+          struct PauseIntent: AppIntent {
+              static let title: LocalizedStringResource = "Mettre les filtres en pause"
+              static let description = IntentDescription("Le DNS reste chiffré, seuls les blocages sont levés.")
+
+              static var parameterSummary: some ParameterSummary {
+                  Summary("Mettre les filtres en pause pendant \(\.$duration)")
+              }
+
+              @Parameter(title: "Durée", default: .five)
+              var duration: PauseDuration
+
+              @MainActor
+              func perform() async throws -> some IntentResult & ProvidesDialog {
+                  try await setPause(minutes: duration.minutes)
+                  return .result(dialog: "Les filtres sont en pause.")
+              }
+          }
+
+          struct ResumeIntent: AppIntent {
+              static let title: LocalizedStringResource = "Réactiver les filtres"
+              static let description = IntentDescription("Met fin à la pause des filtres.")
+
+              @MainActor
+              func perform() async throws -> some IntentResult & ProvidesDialog {
+                  try await setPause(minutes: 0)
+                  return .result(dialog: "Les filtres sont réactivés.")
+              }
+          }
+
+          struct StatusIntent: AppIntent {
+              static let title: LocalizedStringResource = "Obtenir l'état"
+              static let description = IntentDescription("Donne l'état de la protection et le serveur en service.")
+
+              @MainActor
+              func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
+                  let store = Store.shared
+                  await store.ready()
+                  await store.refresh()
+                  let text = "\(store.statusText). \(store.statusDetail)"
+                  return .result(value: text, dialog: "\(text)")
+              }
+          }
+
+          struct FloShortcuts: AppShortcutsProvider {
+              static var appShortcuts: [AppShortcut] {
+                  AppShortcut(
+                      intent: StartIntent(), phrases: ["Activer \(.applicationName)", "Activer la protection \(.applicationName)"],
+                      shortTitle: "Activer", systemImageName: "power")
+                  AppShortcut(
+                      intent: StopIntent(), phrases: ["Arrêter \(.applicationName)", "Désactiver \(.applicationName)"],
+                      shortTitle: "Arrêter", systemImageName: "poweroff")
+                  AppShortcut(
+                      intent: PauseIntent(), phrases: ["Mettre les filtres \(.applicationName) en pause", "Pause des filtres \(.applicationName)"],
+                      shortTitle: "Pause des filtres", systemImageName: "pause.circle")
+                  AppShortcut(
+                      intent: ResumeIntent(), phrases: ["Réactiver les filtres \(.applicationName)"],
+                      shortTitle: "Réactiver les filtres", systemImageName: "play.circle")
+                  AppShortcut(
+                      intent: StatusIntent(), phrases: ["État de \(.applicationName)"],
+                      shortTitle: "État", systemImageName: "waveform.path.ecg")
+              }
+          }
+          FIN
+          cat > App/Services.swift <<'FIN'
+          import SwiftUI
+
+          /// Services à bloquer en un geste. Domaines vérifiés avec la liste publique HostlistsRegistry d'AdGuard, décembre 2026.
+          struct Service: Identifiable {
+              let id: String
+              let name: String
+              let symbol: String
+              let domains: [String]
+
+              static let all: [Service] = [
+                  Service(id: "tiktok", name: "TikTok", symbol: "music.note", domains: [
+                      "tiktok.com", "tiktokv.com", "tiktokv.eu", "tiktokcdn.com", "tiktokcdn-eu.com", "tiktokcdn-us.com", "tiktokrow-cdn.com",
+                      "ttlivecdn.com", "byteoversea.com", "ibyteimg.com", "ttwstatic.com", "musical.ly", "muscdn.com"]),
+                  Service(id: "instagram", name: "Instagram", symbol: "camera.fill", domains: [
+                      "instagram.com", "cdninstagram.com", "ig.me", "igcdn.com", "igsonar.com"]),
+                  Service(id: "facebook", name: "Facebook et Messenger", symbol: "person.2.fill", domains: [
+                      "facebook.com", "facebook.net", "fbcdn.net", "fbsbx.com", "fb.com", "fb.me", "messenger.com", "m.me"]),
+                  Service(id: "youtube", name: "YouTube", symbol: "play.rectangle.fill", domains: [
+                      "youtube.com", "youtube.fr", "youtu.be", "googlevideo.com", "ytimg.com", "youtube-nocookie.com", "youtubekids.com",
+                      "youtubei.googleapis.com", "youtube.googleapis.com", "youtube-ui.l.google.com", "wide-youtube.l.google.com"]),
+                  Service(id: "snapchat", name: "Snapchat", symbol: "message.fill", domains: [
+                      "snapchat.com", "sc-cdn.net", "snap-dev.net", "snapkit.co", "snapads.com", "sc-gw.com"]),
+                  Service(id: "x", name: "X (Twitter)", symbol: "at", domains: ["x.com", "twitter.com", "twimg.com", "t.co", "twttr.com"]),
+                  Service(id: "reddit", name: "Reddit", symbol: "bubble.left.and.bubble.right.fill", domains: [
+                      "reddit.com", "redd.it", "redditstatic.com", "redditmedia.com"]),
+                  Service(id: "discord", name: "Discord", symbol: "headphones", domains: [
+                      "discord.com", "discord.gg", "discord.media", "discordapp.com", "discordapp.net", "discordcdn.com"]),
+                  Service(id: "twitch", name: "Twitch", symbol: "video.fill", domains: [
+                      "twitch.tv", "ttvnw.net", "jtvnw.net", "twitchcdn.net", "twitchsvc.net", "ext-twitch.tv"]),
+                  Service(id: "pinterest", name: "Pinterest", symbol: "pin.fill", domains: ["pinterest.com", "pinterest.fr", "pinimg.com", "pin.it"]),
+                  Service(id: "roblox", name: "Roblox", symbol: "gamecontroller.fill", domains: ["roblox.com", "rbxcdn.com", "rbx.com", "rbxinfra.com"]),
+                  Service(id: "netflix", name: "Netflix", symbol: "tv.fill", domains: [
+                      "netflix.com", "netflix.net", "nflxvideo.net", "nflximg.net", "nflximg.com", "nflxext.com", "nflxso.net"]),
+                  Service(id: "disney", name: "Disney+", symbol: "sparkles.tv.fill", domains: [
+                      "disneyplus.com", "disney-plus.net", "bamgrid.com", "media.dssott.com"]),
+                  Service(id: "prime", name: "Prime Video", symbol: "play.tv.fill", domains: [
+                      "primevideo.com", "amazonvideo.com", "aiv-delivery.net", "atv-ps.amazon.com", "atv-ps-eu.amazon.com", "atv-ext-eu.amazon.com"]),
+                  Service(id: "chatgpt", name: "ChatGPT", symbol: "ellipsis.bubble.fill", domains: [
+                      "chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com"]),
+              ]
+
+              static func domains(_ ids: [String]) -> [String] {
+                  all.filter { ids.contains($0.id) }.flatMap(\.domains)
+              }
+          }
+
+          struct ServiceRows: View {
+              @Binding var selected: [String]
+
+              var body: some View {
+                  ForEach(Service.all) { service in
+                      Toggle(isOn: chosen(service.id)) {
+                          Described(title: service.name, symbol: service.symbol, color: selected.contains(service.id) ? .relay : .flo)
+                      }
+                  }
+              }
+
+              private func chosen(_ id: String) -> Binding<Bool> {
+                  Binding(
+                      get: { selected.contains(id) },
+                      set: { on in
+                          selected.removeAll { $0 == id }
+                          if on { selected.append(id) }
+                      })
+              }
+          }
+
+          struct ServicesView: View {
+              @Environment(Store.self) private var store
+
+              var body: some View {
+                  @Bindable var store = store
+                  GlassList {
+                      Section {
+                          ServiceRows(selected: $store.settings.services)
+                      } footer: {
+                          Text("Bloqués en permanence. Pour bloquer à certaines heures seulement, passer par Horaires. Bloquer Facebook peut gêner Instagram, ils partagent des serveurs.")
+                      }
+                  }
+                  .navigationTitle("Services bloqués")
+                  .navigationBarTitleDisplayMode(.inline)
+              }
+          }
+          FIN
+          cat > App/StatsView.swift <<'FIN'
+          import Charts
+          import SwiftUI
+
+          struct StatsView: View {
+              private struct Line: Identifiable {
+                  let id: String
+                  let proto: String
+                  let iface: String
+                  var ok = 0
+                  var fail = 0
+                  var ms = 0
+
+                  var tries: Int { ok + fail }
+                  var rate: Double { tries == 0 ? 0 : Double(ok) / Double(tries) }
+
+                  var network: String {
+                      switch iface {
+                      case "wifi": "Wi-Fi"
+                      case "cellular": "réseau mobile"
+                      default: "autre réseau"
+                      }
+                  }
+
+                  var symbol: String { iface == "wifi" ? "wifi" : "antenna.radiowaves.left.and.right" }
+
+                  var detail: String {
+                      let average = ok == 0 ? "aucune réponse" : "\(ms / ok) ms en moyenne"
+                      return "\(average), \(tries.formatted()) essais"
+                  }
+              }
+
+              @Environment(Store.self) private var store
+              @State private var clearing = false
+
+              var body: some View {
+                  @Bindable var store = store
+                  GlassList {
+                      if let stats = store.stats {
+                          if stats.health.isEmpty {
+                              Section("Fiabilité") {
+                                  Text("Les premiers résultats arrivent après quelques minutes d'utilisation.").foregroundStyle(.secondary)
+                              }
+                          }
+                          ForEach(servers(stats), id: \.self) { id in
+                              Section(name(id)) {
+                                  ForEach(lines(stats, server: id)) { line in
+                                      row(line)
+                                  }
+                              }
+                          }
+                          if !stats.days.isEmpty {
+                              Section("Requêtes par jour") {
+                                  chart(stats.days).frame(height: 160).padding(.vertical, 8)
+                              }
+                          }
+                          Section {
+                              Toggle(isOn: $store.settings.blockStats) {
+                                  Described(title: "Compter les domaines bloqués", detail: "Garde leur nom 7 jours, sur cet iPhone", symbol: "hand.raised.fill")
+                              }
+                              ForEach(stats.top, id: \.name) { item in
+                                  LabeledContent(item.name, value: item.count.formatted())
+                              }
+                          } header: {
+                              Text("Domaines les plus bloqués")
+                          }
+                          Section {
+                              Button("Effacer les statistiques", role: .destructive) { clearing = true }
+                          } footer: {
+                              Text("Sur 7 jours, uniquement sur cet iPhone. Un essai raté ne compte que si le réseau marchait à ce moment-là : les zones sans réseau ne faussent pas le résultat.")
+                          }
+                      } else {
+                          Text("Les statistiques se lisent quand la protection est active.").foregroundStyle(.secondary)
+                      }
+                  }
+                  .navigationTitle("Statistiques")
+                  .navigationBarTitleDisplayMode(.inline)
+                  .confirmationDialog("Effacer toutes les statistiques ?", isPresented: $clearing, titleVisibility: .visible) {
+                      Button("Tout effacer", role: .destructive) { Task { await store.clearStats() } }
+                  }
+                  .task {
+                      while !Task.isCancelled {
+                          await store.refreshStats()
+                          try? await Task.sleep(for: .seconds(5))
+                      }
+                  }
+              }
+
+              private func row(_ line: Line) -> some View {
+                  HStack {
+                      Described(title: "\(line.proto), \(line.network)", detail: line.detail, symbol: line.symbol)
+                      Spacer()
+                      Text(line.rate.formatted(.percent.precision(.fractionLength(0...1))))
+                          .font(.headline)
+                          .monospacedDigit()
+                          .foregroundStyle(line.rate >= 0.97 ? Color.flo : Color.relay)
+                  }
+              }
+
+              private func servers(_ stats: EngineStats) -> [String] {
+                  let known = store.settings.servers.map(\.id)
+                  let seen = Set(stats.health.map(\.server))
+                  return known.filter { seen.contains($0) }
+              }
+
+              private func name(_ id: String) -> String {
+                  store.settings.servers.first { $0.id == id }?.name ?? id
+              }
+
+              private func lines(_ stats: EngineStats, server: String) -> [Line] {
+                  var result: [String: Line] = [:]
+                  for item in stats.health where item.server == server {
+                      let key = item.proto + item.iface
+                      var line = result[key] ?? Line(id: key, proto: item.proto, iface: item.iface)
+                      line.ok += item.ok
+                      line.fail += item.fail
+                      line.ms += item.ms
+                      result[key] = line
+                  }
+                  return result.values.sorted { $0.tries > $1.tries }
+              }
+
+              private func chart(_ days: [EngineStats.Day]) -> some View {
+                  Chart(days, id: \.day) { day in
+                      BarMark(x: .value("Jour", label(day.day)), y: .value("Requêtes", day.total - day.blocked))
+                          .foregroundStyle(Color.flo)
+                      BarMark(x: .value("Jour", label(day.day)), y: .value("Bloquées", day.blocked))
+                          .foregroundStyle(Color.relay)
+                  }
+                  .accessibilityLabel("Requêtes et blocages par jour")
+              }
+
+              /// « 2026-12-22 » devient « 22/12 ».
+              private func label(_ day: String) -> String {
+                  let parts = day.split(separator: "-")
+                  return parts.count == 3 ? "\(parts[2])/\(parts[1])" : day
+              }
+          }
+          FIN
+      - name: Appli, partie 2
+        run: |
           cat > App/Components.swift <<'FIN'
           import SwiftUI
 
@@ -237,6 +597,29 @@ jobs:
                   .overlay { Circle().strokeBorder(ring, lineWidth: 2) }
                   .frame(width: size, height: size)
                   .accessibilityHidden(true)
+              }
+          }
+
+          /// Demande Face ID ou le code avant d'afficher le contenu, si le verrouillage est activé.
+          struct Locked<Content: View>: View {
+              @Environment(Store.self) private var store
+              @ViewBuilder var content: Content
+
+              var body: some View {
+                  if store.settings.lock && !store.unlocked {
+                      ContentUnavailableView {
+                          Label("Verrouillé", systemImage: "lock.fill")
+                      } description: {
+                          Text("Face ID ou le code de l'iPhone est demandé.")
+                      } actions: {
+                          Button("Déverrouiller") { Task { await store.unlock() } }
+                              .buttonStyle(.glassProminent)
+                      }
+                      .background { Backdrop() }
+                      .task { await store.unlock() }
+                  } else {
+                      content
+                  }
               }
           }
 
@@ -364,7 +747,7 @@ jobs:
               }
           }
           FIN
-      - name: Appli, partie 2
+      - name: Appli, partie 3
         run: |
           cat > App/StatusView.swift <<'FIN'
           import Charts
@@ -394,6 +777,8 @@ jobs:
                                   LatencyCard()
                                   tiles
                               }
+                              if store.isConnected { FilterCard() }
+                              if let version = store.availableUpdate { Card { UpdateLink(version: version) } }
                               links
                           }
                           .padding(.horizontal, 16)
@@ -406,7 +791,7 @@ jobs:
                       .toolbar {
                           ToolbarItem(placement: .topBarTrailing) {
                               NavigationLink {
-                                  SettingsView()
+                                  Locked { SettingsView() }
                               } label: {
                                   Image(systemName: "slider.horizontal.3")
                               }
@@ -473,8 +858,22 @@ jobs:
                           }
                           Divider().padding(.vertical, 12)
                       }
+                      if store.settings.mode == .relay {
+                          NavigationLink {
+                              Locked { StatsView() }
+                          } label: {
+                              HStack {
+                                  Described(title: "Statistiques", detail: "Fiabilité des serveurs sur 7 jours", symbol: "chart.bar.fill")
+                                  Spacer()
+                                  Image(systemName: "chevron.right").font(.footnote.bold()).foregroundStyle(Color.secondary)
+                              }
+                              .contentShape(Rectangle())
+                          }
+                          .buttonStyle(.plain)
+                          Divider().padding(.vertical, 12)
+                      }
                       NavigationLink {
-                          SettingsView()
+                          Locked { SettingsView() }
                       } label: {
                           HStack {
                               Described(
@@ -488,6 +887,107 @@ jobs:
                       }
                       .buttonStyle(.plain)
                   }
+              }
+          }
+
+          /// Pause des filtres et déblocage d'un site. Absent tant qu'aucun filtre n'est actif.
+          private struct FilterCard: View {
+              @Environment(Store.self) private var store
+              @State private var showsRecent = false
+
+              private var pausedUntil: Date? {
+                  guard let until = store.state?.pausedUntil else { return nil }
+                  let date = Date(timeIntervalSince1970: TimeInterval(until))
+                  return date > Date() ? date : nil
+              }
+
+              var body: some View {
+                  if store.settings.hasFilters {
+                      Card {
+                          if let pausedUntil {
+                              HStack {
+                                  Described(
+                                      title: "Filtres en pause", detail: "Jusqu'à \(pausedUntil.formatted(date: .omitted, time: .shortened))",
+                                      symbol: "pause.fill", color: .relay)
+                                  Spacer()
+                                  Button("Reprendre") { Task { await store.pauseFilters(minutes: 0) } }
+                                      .buttonStyle(.glass)
+                              }
+                          } else {
+                              HStack(spacing: 10) {
+                                  Button {
+                                      showsRecent = true
+                                  } label: {
+                                      Label("Site cassé ?", systemImage: "wrench.adjustable.fill").frame(maxWidth: .infinity)
+                                  }
+                                  Menu {
+                                      Button("5 minutes") { pause(5) }
+                                      Button("30 minutes") { pause(30) }
+                                      Button("1 heure") { pause(60) }
+                                  } label: {
+                                      Label("Pause", systemImage: "pause.fill").frame(maxWidth: .infinity)
+                                  }
+                              }
+                              .buttonStyle(.glass)
+                          }
+                      }
+                      .sheet(isPresented: $showsRecent) { Locked { BrokenSiteView() } }
+                  }
+              }
+
+              private func pause(_ minutes: Int) {
+                  Task { await store.pauseFilters(minutes: minutes) }
+              }
+          }
+
+          private struct BrokenSiteView: View {
+              @Environment(Store.self) private var store
+              @Environment(\.dismiss) private var dismiss
+
+              var body: some View {
+                  NavigationStack {
+                      GlassList {
+                          Section {
+                              if store.recent.isEmpty {
+                                  Text("Rien n'a été bloqué depuis 10 minutes.").foregroundStyle(.secondary)
+                              }
+                              ForEach(store.recent, id: \.name) { block in
+                                  HStack {
+                                      Described(title: block.name, detail: "\(block.source), \(time(block.t))")
+                                      Spacer()
+                                      Menu("Débloquer") {
+                                          Button("Pendant 10 minutes") { allow(block, forever: false) }
+                                          Button("Pour toujours") { allow(block, forever: true) }
+                                      }
+                                      .buttonStyle(.glass)
+                                  }
+                              }
+                          } footer: {
+                              Text("Ouvrir le site ou l'appli qui pose problème, puis revenir ici. Débloquer un domaine à la fois, et recharger la page.")
+                          }
+                      }
+                      .navigationTitle("Bloqué récemment")
+                      .navigationBarTitleDisplayMode(.inline)
+                      .toolbar {
+                          ToolbarItem(placement: .confirmationAction) {
+                              Button("Terminé") { dismiss() }
+                          }
+                      }
+                      .task {
+                          while !Task.isCancelled {
+                              await store.refreshRecent()
+                              try? await Task.sleep(for: .seconds(2))
+                          }
+                      }
+                  }
+              }
+
+              private func time(_ t: Int) -> String {
+                  Date(timeIntervalSince1970: TimeInterval(t)).formatted(date: .omitted, time: .shortened)
+              }
+
+              private func allow(_ block: RecentBlock, forever: Bool) {
+                  Task { await store.allow(block.name, forever: forever) }
               }
           }
 
@@ -688,6 +1188,10 @@ jobs:
                       } else {
                           result.append(Segment(id: result.count, server: sample.server, points: [sample]))
                       }
+          FIN
+      - name: Appli, partie 4
+        run: |
+          cat >> App/StatusView.swift <<'FIN'
                   }
                   return result
               }
@@ -790,8 +1294,6 @@ jobs:
               }
           }
           FIN
-      - name: Appli, partie 3
-        run: |
           cat > App/ServersView.swift <<'FIN'
           import SwiftUI
 
@@ -955,10 +1457,19 @@ jobs:
                       Picker("Protocole", selection: $server.proto) {
                           ForEach(server.protos) { Text($0.rawValue).tag($0) }
                       }
+                      if !server.mobileProtos.isEmpty {
+                          Picker("En réseau mobile", selection: $server.mobileProto) {
+                              Text("Le même").tag(Proto?.none)
+                              ForEach(server.mobileProtos) { Text($0.rawValue).tag(Proto?.some($0)) }
+                          }
+                      }
                   } footer: {
-                      Text(server.proto.help)
+                      Text(server.mobileProtos.isEmpty ? server.proto.help : server.proto.help + " Sur un réseau mobile faible, DoH est souvent plus stable.")
                   }
-                  .onChange(of: server.proto) { old, new in convert(from: old, to: new) }
+                  .onChange(of: server.proto) { old, new in
+                      if new.usesStamp || server.mobileProto == new { server.mobileProto = nil }
+                      convert(from: old, to: new)
+                  }
 
                   Section {
                       TextField("Nom", text: $server.name)
@@ -1161,7 +1672,7 @@ jobs:
               }
           }
           FIN
-      - name: Appli, partie 4
+      - name: Appli, partie 5
         run: |
           cat > App/RulesView.swift <<'FIN'
           import NetworkExtension
@@ -1357,6 +1868,13 @@ jobs:
                               Text(listStatus)
                           }
                           Section("Règles personnelles") {
+                              NavigationLink {
+                                  ServicesView()
+                              } label: {
+                                  LabeledContent { Text("\(store.settings.services.count)") } label: {
+                                      Described(title: "Services", detail: "TikTok, YouTube, Netflix, etc.", symbol: "square.grid.2x2.fill")
+                                  }
+                              }
                               texts("Domaines bloqués", "hand.raised.fill", "exemple.com", "Le domaine et tous ses sous-domaines sont bloqués.", $store.settings.blocked)
                               texts("Domaines autorisés", "checkmark", "exemple.com", "Ces domaines ne sont jamais bloqués, même s'ils sont dans une liste.", $store.settings.allowed)
                               texts("Adresses IP bloquées", "number", "203.0.113.0/24", "Une réponse qui contient l'une de ces adresses est bloquée.", $store.settings.blockedIPs)
@@ -1394,6 +1912,7 @@ jobs:
                   if let entries = store.state?.filterEntries, entries > 0 {
                       return "\(entries.formatted()) domaines chargés. Mise à jour automatique chaque jour."
                   }
+                  if !store.settings.lists.contains(where: \.enabled) { return "Aucune liste active." }
                   return "Les listes sont téléchargées une fois la protection active, puis chaque jour."
               }
 
@@ -1470,7 +1989,7 @@ jobs:
                           } label: {
                               Described(
                                   title: schedule.name,
-                                  detail: "\(Schedule.text(schedule.from)) à \(Schedule.text(schedule.to)), \(schedule.domains.count) domaine(s)")
+                                  detail: summary(schedule))
                           }
                       }
                       .onDelete { store.settings.schedules.remove(atOffsets: $0) }
@@ -1478,6 +1997,11 @@ jobs:
                   }
                   .navigationTitle("Horaires")
                   .navigationBarTitleDisplayMode(.inline)
+              }
+
+              private func summary(_ schedule: Schedule) -> String {
+                  let services = schedule.services ?? []
+                  return "\(Schedule.text(schedule.from)) à \(Schedule.text(schedule.to)), \(schedule.domains.count) domaine(s), \(services.count) service(s)"
               }
           }
 
@@ -1501,9 +2025,16 @@ jobs:
                       Section("Domaines bloqués") {
                           TextRows(items: $schedule.domains, prompt: "exemple.com")
                       }
+                      Section("Services bloqués") {
+                          ServiceRows(selected: services)
+                      }
                   }
                   .navigationTitle(schedule.name)
                   .navigationBarTitleDisplayMode(.inline)
+              }
+
+              private var services: Binding<[String]> {
+                  Binding(get: { schedule.services ?? [] }, set: { schedule.services = $0 })
               }
 
               private func enabled(_ day: Int) -> Binding<Bool> {
@@ -1525,7 +2056,7 @@ jobs:
               }
           }
           FIN
-      - name: Appli, partie 5
+      - name: Appli, partie 6
         run: |
           cat > App/JournalView.swift <<'FIN'
           import SwiftUI
@@ -1678,6 +2209,7 @@ jobs:
                   case "blocked": "hand.raised.fill"
                   case "cache": "bolt.fill"
                   case "Filtres": "line.3.horizontal.decrease"
+                  case "Mise à jour": "arrow.down"
                   default: "arrow.up.right"
                   }
               }
@@ -1697,6 +2229,7 @@ jobs:
           }
           FIN
           cat > App/SettingsView.swift <<'FIN'
+          import AppIntents
           import SwiftUI
           import UniformTypeIdentifiers
 
@@ -1721,6 +2254,7 @@ jobs:
                       }
                       failover
                       privacy
+                      access
                       Section {
                           Picker("Réponses gardées en mémoire", selection: $store.settings.cacheSize) {
                               Text("Aucune").tag(0)
@@ -1751,6 +2285,7 @@ jobs:
                       } header: {
                           Text("Configuration")
                       }
+                      updates
                       about
                   }
                   .navigationTitle("Réglages")
@@ -1806,9 +2341,61 @@ jobs:
                   }
               }
 
+              private var notify: Binding<Bool> {
+                  Binding(get: { store.settings.notify }, set: { on in Task { await store.setNotify(on) } })
+              }
+
+              private var lock: Binding<Bool> {
+                  Binding(get: { store.settings.lock }, set: { on in Task { await store.setLock(on) } })
+              }
+
+              private var access: some View {
+                  Section {
+                      Toggle(isOn: notify) {
+                          Described(title: "Alertes", detail: "Tous les serveurs muets depuis 1 min, ou relais depuis 10 min", symbol: "bell.fill")
+                      }
+                      Toggle(isOn: lock) {
+                          Described(title: "Verrouiller par Face ID", detail: "Journal, filtres, statistiques et réglages", symbol: "faceid")
+                      }
+                      ShortcutsLink()
+                  } header: {
+                      Text("Alertes et accès")
+                  } footer: {
+                      Text("Raccourcis et Siri : activer, arrêter, mettre les filtres en pause, obtenir l'état.")
+                  }
+              }
+
+              private var updates: some View {
+                  @Bindable var store = store
+                  return Section {
+                      LabeledContent("Moteur", value: "dnscrypt-proxy " + (Bundle.main.infoDictionary?["FloEngineVersion"] as? String ?? ""))
+                      Button("Vérifier les mises à jour") { Task { await store.checkUpdate() } }
+                          .disabled(store.updateCheck == .checking)
+                      switch store.updateCheck {
+                      case .checking?: ProgressView()
+                      case .upToDate?: Label("Le moteur est à jour", systemImage: "checkmark.circle.fill").foregroundStyle(Color.flo)
+                      case .failed(let reason)?: Text("Vérification impossible : \(reason)").foregroundStyle(Color.relay)
+                      default: EmptyView()
+                      }
+                      if let version = store.availableUpdate { UpdateLink(version: version) }
+                      Toggle("Vérification automatique", isOn: $store.settings.checkUpdates)
+                      if store.settings.checkUpdates {
+                          Picker("Fréquence", selection: $store.settings.updateHours) {
+                              Text("Toutes les 4 h").tag(4)
+                              Text("2 fois par jour").tag(12)
+                              Text("1 fois par jour").tag(24)
+                              Text("1 fois par semaine").tag(168)
+                          }
+                      }
+                  } header: {
+                      Text("Mises à jour")
+                  } footer: {
+                      Text("Lit la dernière version de dnscrypt-proxy sur GitHub, qui voit alors l'adresse IP de l'iPhone. Rien d'autre n'est envoyé.")
+                  }
+              }
+
               private var about: some View {
                   Section("À propos") {
-                      LabeledContent("Moteur", value: "dnscrypt-proxy " + (Bundle.main.infoDictionary?["FloEngineVersion"] as? String ?? ""))
                       LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")
                       if let memory = store.state?.memory {
                           LabeledContent("Mémoire utilisée par le moteur", value: "\(memory / 1_048_576) Mo")
@@ -1817,6 +2404,21 @@ jobs:
                       NavigationLink("Licences") { LicencesView() }
                       if let url = URL(string: "https://github.com/florent4040/FloDNS") {
                           Link("Code source", destination: url)
+                      }
+                  }
+              }
+          }
+
+          /// Ouvre la page du build, qui prend toujours la dernière version.
+          struct UpdateLink: View {
+              let version: String
+
+              var body: some View {
+                  if let url = URL(string: "https://github.com/florent4040/FloDNS/actions/workflows/build.yml") {
+                      Link(destination: url) {
+                          Described(
+                              title: "dnscrypt-proxy \(version) est disponible", detail: "Ouvrir la page du build pour le relancer",
+                              symbol: "arrow.down.circle.fill", color: .relay)
                       }
                   }
               }
@@ -1838,7 +2440,7 @@ jobs:
               }
           }
           FIN
-      - name: Appli, partie 6
+      - name: Appli, partie 7
         run: |
           cat > App/Settings.swift <<'FIN'
           import Foundation
@@ -1883,6 +2485,8 @@ jobs:
               var dnssec = true
               var nolog = true
               var enabled = true
+              /// Protocole en réseau mobile, nil pour garder le même partout.
+              var mobileProto: Proto?
 
               var subtitle: String {
                   [place, proto.rawValue, note].filter { !$0.isEmpty }.joined(separator: ", ")
@@ -1904,14 +2508,15 @@ jobs:
               var engine: EngineConfig.Server {
                   EngineConfig.Server(
                       id: id, name: name, proto: proto.rawValue, url: url, host: host, ips: ips,
-                      port: port, stamp: stamp, dnssec: dnssec, nolog: nolog)
+                      port: port, stamp: stamp, dnssec: dnssec, nolog: nolog,
+                      mobileProto: proto.usesStamp ? "" : mobileProto?.rawValue ?? "")
               }
 
               init() {}
 
               init(
                   id: String, name: String, place: String, note: String, proto: Proto, url: String = "", host: String = "",
-                  ips: [String] = [], port: Int = 0, stamp: String = "", enabled: Bool = true
+                  ips: [String] = [], port: Int = 0, stamp: String = "", nolog: Bool = true, enabled: Bool = true
               ) {
                   self.id = id
                   self.name = name
@@ -1923,6 +2528,7 @@ jobs:
                   self.ips = ips
                   self.port = port
                   self.stamp = stamp
+                  self.nolog = nolog
                   self.enabled = enabled
               }
 
@@ -1956,21 +2562,25 @@ jobs:
                   return known.contains(proto) ? known : [proto] + known
               }
 
+              /// DNSCrypt et ODoH passent par un lien sdns://, pas par un simple changement de protocole.
+              var mobileProtos: [Proto] { proto.usesStamp ? [] : protos.filter { !$0.usesStamp && $0 != proto } }
+
               static let preselection: [Server] = [
                   Server(
                       id: "digitale", name: "Digitale Gesellschaft", place: "Suisse", note: "sans filtre", proto: .doh3,
                       url: "https://dns.digitale-gesellschaft.ch/dns-query",
                       ips: ["185.95.218.42", "185.95.218.43", "2a05:fc84::42", "2a05:fc84::43"]),
                   Server(
-                      id: "switch", name: "SWITCH", place: "Suisse", note: "anti-malware", proto: .doh,
-                      url: "https://dns.switch.ch/dns-query",
-                      ips: ["130.59.31.248", "130.59.31.251", "2001:620:0:ff::2", "2001:620:0:ff::3"]),
-                  Server(
                       id: "applied", name: "Applied Privacy", place: "Autriche", note: "sans filtre", proto: .dot,
                       host: "dot1.applied-privacy.net", ips: ["146.255.56.98", "2a02:1b8:10:234::2"], port: 443),
                   Server(
                       id: "nwps", name: "NWPS.fi", place: "Finlande", note: "sans filtre", proto: .dnscrypt,
                       stamp: "sdns://AQcAAAAAAAAAEzk1LjIxNi4xMzguMTQxOjg0NDMguorzbtc_JWEU0KBhGLZWuvInIeGd-R5CcEHYS-SIz7cXMi5kbnNjcnlwdC1jZXJ0Lm53cHMuZmk"),
+                  // Archive les noms demandés sous forme agrégée : pas « sans journaux ».
+                  Server(
+                      id: "switch", name: "SWITCH", place: "Suisse", note: "anti-malware", proto: .doh,
+                      url: "https://dns.switch.ch/dns-query",
+                      ips: ["130.59.31.248", "130.59.31.251", "2001:620:0:ff::2", "2001:620:0:ff::3"], nolog: false, enabled: false),
                   Server(
                       id: "quad9", name: "Quad9", place: "Suisse", note: "anti-malware", proto: .doh3,
                       url: "https://dns.quad9.net/dns-query", ips: ["9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9"],
@@ -2063,6 +2673,7 @@ jobs:
               var from = 22 * 60
               var to = 7 * 60
               var domains: [String] = []
+              var services: [String]?
 
               static func text(_ minutes: Int) -> String {
                   String(format: "%d:%02d", minutes / 60, minutes % 60)
@@ -2076,8 +2687,8 @@ jobs:
 
               var mode = Mode.relay
               var servers = Server.preselection
-              /// Absent des réglages enregistrés avant la 0.3.2.
-              var revision = 1
+              /// Format des réglages : 1 depuis la 0.3.2, 2 depuis la 0.4.0.
+              var revision = 2
               var rules: [Rule] = []
               var applyByDefault = true
 
@@ -2096,14 +2707,15 @@ jobs:
               var lists = [
                   BlockList(
                       id: "light", name: "Publicités et traqueurs", detail: "HaGeZi Light",
-                      url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/light-onlydomains.txt"),
+                      url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/light-onlydomains.txt", enabled: false),
                   BlockList(
                       id: "tif", name: "Menaces", detail: "HaGeZi Threat Intelligence, version mini",
-                      url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/tif.mini-onlydomains.txt"),
+                      url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/tif.mini-onlydomains.txt", enabled: false),
                   BlockList(
                       id: "oisd", name: "Publicités, liste réduite", detail: "OISD Small",
                       url: "https://small.oisd.nl/domainswild2", enabled: false),
               ]
+              var services: [String] = []
               var blocked: [String] = []
               var allowed: [String] = []
               var blockedIPs: [String] = []
@@ -2117,6 +2729,22 @@ jobs:
               var logEvents = true
               var logQueries = false
               var keepDays = 7
+              var blockStats = false
+              var notify = false
+              var lock = false
+              var checkUpdates = true
+              /// Heures entre deux recherches de mise à jour.
+              var updateHours = 24
+
+              var hasFilters: Bool {
+                  !services.isEmpty || !blocked.isEmpty || !blockedIPs.isEmpty || lists.contains(where: \.enabled)
+                      || schedules.contains { !$0.domains.isEmpty || !($0.services ?? []).isEmpty }
+              }
+
+              /// Vrai si une règle peut arrêter FloDNS sur ce type de réseau : iOS décide alors seul du démarrage.
+              func mayPause(on interface: Rule.Interface) -> Bool {
+                  !applyByDefault || rules.contains { $0.action == .skip && ($0.interface == .any || $0.interface == interface) }
+              }
 
               var activeServers: [Server] {
                   servers.filter { $0.enabled && $0.isComplete && (!requireDNSSEC || $0.dnssec) && (!requireNoLog || $0.nolog) }
@@ -2139,13 +2767,21 @@ jobs:
                   c.ephemeral = ephemeral
                   c.cacheSize = cacheSize
                   c.lists = lists.filter(\.enabled).map { EngineConfig.List(name: $0.name, url: $0.url) }
+                  c.services = Service.all.filter { services.contains($0.id) }.map {
+                      EngineConfig.Service(name: "Service : \($0.name)", domains: $0.domains)
+                  }
+                  c.blockStats = blockStats
+                  c.notify = notify
+                  c.updateHours = checkUpdates ? updateHours : 0
                   c.blocked = blocked
                   c.allowed = allowed
                   c.blockedIPs = blockedIPs
                   c.cloaks = cloaks.map { EngineConfig.Pair(name: $0.name, value: $0.value) }
                   c.forwards = forwards.map { EngineConfig.Pair(name: $0.name, value: $0.value) }
                   c.schedules = schedules.map {
-                      EngineConfig.Schedule(days: $0.days, from: Schedule.text($0.from), to: Schedule.text($0.to), domains: $0.domains)
+                      EngineConfig.Schedule(
+                          days: $0.days, from: Schedule.text($0.from), to: Schedule.text($0.to),
+                          domains: $0.domains + Service.domains($0.services ?? []))
                   }
                   c.blockIPv6 = blockIPv6
                   c.blockUnqualified = blockUnqualified
@@ -2189,12 +2825,25 @@ jobs:
                   merged.merge(saved) { _, new in new }
                   guard let json = try? JSONSerialization.data(withJSONObject: merged) else { return nil }
                   guard var settings = try? JSONDecoder().decode(AppSettings.self, from: json) else { return nil }
-                  if saved["revision"] == nil {
+                  let revision = saved["revision"] as? Int ?? 0
+                  if revision < 1 {
                       // Ces deux serveurs étaient présélectionnés en DoH alors qu'ils proposent DoH3.
                       for index in settings.servers.indices
                       where ["digitale", "quad9"].contains(settings.servers[index].id) && settings.servers[index].proto == .doh {
                           settings.servers[index].proto = .doh3
                       }
+                  }
+                  if revision < 2 {
+                      // Les listes ne s'activent plus d'office. SWITCH passe en dernier et n'est plus annoncé sans journaux.
+                      for index in settings.lists.indices where !settings.lists[index].custom {
+                          settings.lists[index].enabled = false
+                      }
+                      if let index = settings.servers.firstIndex(where: { $0.id == "switch" }) {
+                          var server = settings.servers.remove(at: index)
+                          server.nolog = false
+                          settings.servers.append(server)
+                      }
+                      settings.revision = 2
                   }
                   return settings
               }
@@ -2262,12 +2911,15 @@ jobs:
               }
           }
           FIN
-      - name: Appli, partie 7
+      - name: Appli, partie 8
         run: |
           cat > App/Store.swift <<'FIN'
           import Foundation
+          import LocalAuthentication
+          import Network
           import NetworkExtension
           import Observation
+          import UserNotifications
 
           struct EngineState: Decodable {
               struct ServerState: Decodable {
@@ -2295,6 +2947,10 @@ jobs:
               var filterEntries: Int
               var engine: String
               var memory: Int
+              /// Fin de la pause des filtres, 0 sans pause.
+              var pausedUntil: Int
+              /// Nouvelle version de dnscrypt-proxy, vide si le moteur est à jour.
+              var update: String
 
               var current: ServerState? { servers.first { $0.state == "current" } }
           }
@@ -2318,6 +2974,42 @@ jobs:
 
               var events: [Event] = []
               var queries: [Query] = []
+          }
+
+          struct EngineStats: Decodable {
+              struct Health: Decodable {
+                  var server: String
+                  var proto: String
+                  var iface: String
+                  var ok: Int
+                  var fail: Int
+                  var ms: Int
+              }
+
+              struct Day: Decodable {
+                  var day: String
+                  var total: Int
+                  var blocked: Int
+              }
+
+              struct Top: Decodable {
+                  var name: String
+                  var count: Int
+              }
+
+              var health: [Health]
+              var days: [Day]
+              var top: [Top]
+          }
+
+          struct RecentBlock: Decodable {
+              var t: Int
+              var name: String
+              var source: String
+          }
+
+          private struct RecentReply: Decodable {
+              var recent: [RecentBlock]
           }
 
           struct CatalogueEntry: Decodable, Identifiable {
@@ -2372,10 +3064,18 @@ jobs:
               var port: Int?
               var token: String?
               var action: String?
+              var domain: String?
+              var minutes: Int?
           }
 
           private struct TestReply: Decodable {
               var ms: Int?
+              var error: String?
+          }
+
+          private struct LatestReply: Decodable {
+              var latest: String?
+              var newer: Bool?
               var error: String?
           }
 
@@ -2388,6 +3088,13 @@ jobs:
               var entries: [CatalogueEntry]
           }
 
+          enum UpdateCheck: Equatable {
+              case checking
+              case upToDate
+              case available(String)
+              case failed(String)
+          }
+
           enum Latency: Equatable {
               case testing
               case ok(Int)
@@ -2396,6 +3103,9 @@ jobs:
 
           @MainActor @Observable
           final class Store {
+              /// Partagé avec les raccourcis, qui peuvent s'exécuter sans écran.
+              static let shared = Store()
+
               var settings = AppSettings.load()
               var error: String?
               private(set) var status = NEVPNStatus.invalid
@@ -2404,6 +3114,10 @@ jobs:
               private(set) var nativeActivated = false
               private(set) var state: EngineState?
               private(set) var log = EngineLog()
+              private(set) var stats: EngineStats?
+              private(set) var recent: [RecentBlock] = []
+              private(set) var unlocked = false
+              private(set) var updateCheck: UpdateCheck?
               private(set) var latency: [String: Latency] = [:]
               private(set) var catalogue: [CatalogueEntry] = []
               /// Raison pour laquelle l'état du moteur est illisible, après plusieurs essais.
@@ -2414,6 +3128,7 @@ jobs:
               @ObservationIgnored private var pending: Task<Void, Never>?
               @ObservationIgnored private var link: (port: Int, token: String)?
               @ObservationIgnored private var failures = 0
+              @ObservationIgnored private var loading: Task<Void, Never>?
 
               /// Lu dans le bundle : reste juste si Feather change l'identifiant à la signature.
               private let tunnelID = Bundle.main.builtInPlugInsURL
@@ -2476,10 +3191,17 @@ jobs:
               // MARK: Démarrage
 
               func observe() async {
-                  await load()
+                  await ready()
                   for await _ in NotificationCenter.default.notifications(named: .NEVPNStatusDidChange) {
                       statusChanged()
                   }
+              }
+
+              /// Charge une seule fois la configuration d'iOS, puis relit l'état du tunnel.
+              func ready() async {
+                  if loading == nil { loading = Task { await load() } }
+                  await loading?.value
+                  statusChanged()
               }
 
               private func load() async {
@@ -2601,7 +3323,17 @@ jobs:
                           try? await Task.sleep(for: .milliseconds(200))
                       }
                   }
+                  // Avec une règle d'arrêt possible sur ce réseau, un démarrage forcé passerait outre : iOS applique les règles seul.
+                  if settings.mayPause(on: await Self.currentInterface()) { return }
                   try? manager.connection.startVPNTunnel()
+              }
+
+              private static func currentInterface() async -> Rule.Interface {
+                  let monitor = NWPathMonitor()
+                  monitor.start(queue: .global())
+                  defer { monitor.cancel() }
+                  try? await Task.sleep(for: .milliseconds(300))
+                  return monitor.currentPath.usesInterfaceType(.wifi) ? .wifi : .cellular
               }
 
               private func stopTunnel() async throws {
@@ -2685,9 +3417,96 @@ jobs:
                   await refreshLog()
               }
 
-              private func remote(_ action: String) async -> Data? {
+              func refreshStats() async {
+                  guard let data = await remote("stats") else { return }
+                  if let stats = try? JSONDecoder().decode(EngineStats.self, from: data) { self.stats = stats }
+              }
+
+              func clearStats() async {
+                  _ = await remote("clearStats")
+                  await refreshStats()
+              }
+
+              func refreshRecent() async {
+                  guard let data = await remote("recent") else { return }
+                  if let reply = try? JSONDecoder().decode(RecentReply.self, from: data) { recent = reply.recent.reversed() }
+              }
+
+              /// 0 minute met fin à la pause. Rend faux si le moteur n'a pas répondu.
+              @discardableResult
+          FIN
+      - name: Appli, partie 9
+        run: |
+          cat >> App/Store.swift <<'FIN'
+              func pauseFilters(minutes: Int) async -> Bool {
+                  guard let data = await remote("pause", minutes: minutes) else { return false }
+                  await refresh()
+                  guard let reply = try? JSONDecoder().decode(TestReply.self, from: data) else { return false }
+                  return reply.error == nil
+              }
+
+              /// Débloque tout de suite, puis enregistre le domaine si c'est pour toujours.
+              func allow(_ domain: String, forever: Bool) async {
+                  _ = await remote("allow", domain: domain, minutes: 10)
+                  if forever, !settings.allowed.contains(domain) { settings.allowed.append(domain) }
+                  await refreshRecent()
+              }
+
+              private func remote(_ action: String, domain: String? = nil, minutes: Int? = nil) async -> Data? {
                   guard status == .connected, let link else { return nil }
-                  return await Self.local(Command(cmd: "remote", port: link.port, token: link.token, action: action))
+                  return await Self.local(
+                      Command(cmd: "remote", port: link.port, token: link.token, action: action, domain: domain, minutes: minutes))
+              }
+
+              // MARK: Mise à jour du moteur
+
+              /// Trouvée par le bouton ou par la vérification automatique.
+              var availableUpdate: String? {
+                  if case .available(let version)? = updateCheck { return version }
+                  guard let version = state?.update, !version.isEmpty else { return nil }
+                  return version
+              }
+
+              func checkUpdate() async {
+                  updateCheck = .checking
+                  let data = await Self.local(Command(cmd: "latest"))
+                  let reply = try? JSONDecoder().decode(LatestReply.self, from: data)
+                  if let latest = reply?.latest {
+                      updateCheck = reply?.newer == true ? .available(latest) : .upToDate
+                  } else {
+                      updateCheck = .failed(reply?.error ?? "Pas de réponse")
+                  }
+              }
+
+              // MARK: Alertes et verrouillage
+
+              func setNotify(_ on: Bool) async {
+                  guard on else {
+                      settings.notify = false
+                      return
+                  }
+                  let granted = (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert])) ?? false
+                  settings.notify = granted
+                  if !granted { error = "Notifications refusées. Les autoriser dans Réglages, Apps, FloDNS." }
+              }
+
+              func setLock(_ on: Bool) async {
+                  if await authenticate() {
+                      settings.lock = on
+                      unlocked = true
+                  }
+              }
+
+              func unlock() async {
+                  if await authenticate() { unlocked = true }
+              }
+
+              func relock() { unlocked = false }
+
+              private func authenticate() async -> Bool {
+                  let context = LAContext()
+                  let reason = "Accéder au journal et aux réglages"
+                  return (try? await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)) ?? false
               }
 
               // MARK: Moteur dans l'appli : tests, liens, catalogue
@@ -2755,8 +3574,6 @@ jobs:
                   defer { if secured { url.stopAccessingSecurityScopedResource() } }
                   guard let data = try? Data(contentsOf: url), let imported = AppSettings.decode(data) else {
                       error = "Ce fichier n'est pas une configuration FloDNS."
-          FIN
-          cat >> App/Store.swift <<'FIN'
                       return
                   }
                   settings = imported
@@ -2805,6 +3622,7 @@ jobs:
                   var stamp = ""
                   var dnssec = false
                   var nolog = false
+                  var mobileProto = ""
               }
 
               struct Rule: Codable, Equatable {
@@ -2817,6 +3635,11 @@ jobs:
               struct List: Codable, Equatable {
                   var name: String
                   var url: String
+              }
+
+              struct Service: Codable, Equatable {
+                  var name: String
+                  var domains: [String]
               }
 
               struct Pair: Codable, Equatable {
@@ -2844,6 +3667,10 @@ jobs:
               var ephemeral = false
               var cacheSize = 4096
               var lists: [List] = []
+              var services: [Service] = []
+              var blockStats = false
+              var notify = false
+              var updateHours = 24
               var blocked: [String] = []
               var allowed: [String] = []
               var blockedIPs: [String] = []
@@ -2884,11 +3711,19 @@ jobs:
           cat > Tunnel/PacketTunnelProvider.swift <<'FIN'
           import Network
           import NetworkExtension
+          import UserNotifications
 
           private let output: flo_output = { data, length in
               guard let data else { return }
               let packet = Data(bytes: data, count: Int(length))
               PacketTunnelProvider.current?.packetFlow.writePackets([packet], withProtocols: [NSNumber(value: AF_INET)])
+          }
+
+          private let notice: flo_notice = { title, body in
+              let content = UNMutableNotificationContent()
+              content.title = String(cString: title)
+              content.body = String(cString: body)
+              UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "incident", content: content, trigger: nil))
           }
 
           final class PacketTunnelProvider: NEPacketTunnelProvider {
@@ -2916,6 +3751,8 @@ jobs:
                       completionHandler(Self.failure(message))
                       return
                   }
+
+                  FloNotice(notice)
 
                   // Seul le serveur DNS local passe par le tunnel, le reste du trafic n'est pas touché.
                   let ipv4 = NEIPv4Settings(addresses: ["198.18.0.1"], subnetMasks: ["255.255.255.255"])
@@ -3024,6 +3861,8 @@ jobs:
           void FloStop(void);
           char *_Nullable FloCommand(const char *_Nonnull command);
           void FloPacket(const uint8_t *_Nonnull data, int32_t length, flo_output _Nonnull output);
+          typedef void (*flo_notice)(const char *_Nonnull title, const char *_Nonnull body);
+          void FloNotice(flo_notice _Nonnull notice);
           void FloFree(char *_Nonnull text);
           FIN
           cat > Engine/patch.sh <<'FIN'
@@ -3075,6 +3914,8 @@ jobs:
           	Stamp  string   `json:"stamp"`
           	DNSSEC bool     `json:"dnssec"`
           	NoLog  bool     `json:"nolog"`
+
+          	MobileProto string `json:"mobileProto"` // protocole préféré en réseau mobile, vide = le même
           }
 
           type floRule struct {
@@ -3087,6 +3928,11 @@ jobs:
           type floList struct {
           	Name string `json:"name"`
           	URL  string `json:"url"`
+          }
+
+          type floService struct {
+          	Name    string   `json:"name"`
+          	Domains []string `json:"domains"`
           }
 
           type floPair struct {
@@ -3113,6 +3959,10 @@ jobs:
           	Ephemeral        bool          `json:"ephemeral"`
           	CacheSize        int           `json:"cacheSize"`
           	Lists            []floList     `json:"lists"`
+          	Services         []floService  `json:"services"`
+          	BlockStats       bool          `json:"blockStats"`
+          	Notify           bool          `json:"notify"`
+          	UpdateHours      int           `json:"updateHours"` // 0 = jamais
           	Blocked          []string      `json:"blocked"`
           	Allowed          []string      `json:"allowed"`
           	BlockedIPs       []string      `json:"blockedIPs"`
@@ -3141,6 +3991,10 @@ jobs:
           	floServer
           	stamp     stamps.ServerStamp
           	own       floUpstream // DoH, DoH3, DoT, DoQ
+          	alt       floServer   // le même serveur avec son protocole en réseau mobile
+          	cell      floUpstream
+          	onCell    atomic.Bool
+          	note      func(proto string, start time.Time, err error)
           	pick      *ServerInfo // présenté à dnscrypt-proxy pendant le traitement
           	prepMu    sync.Mutex
           	info      *ServerInfo
@@ -3202,6 +4056,13 @@ jobs:
           	queries     []floQuery
           	samples     []floSample
           	lists       atomic.Pointer[[]floHashList]
+          	services    []floHashList
+          	stats       *floStats
+          	recent      []floRecent
+          	lift        floLift
+          	incident    time.Time // début de la panne ou du relais en cours
+          	alerted     bool
+          	update      floUpdate
           	stop        chan struct{}
           }
 
@@ -3259,20 +4120,18 @@ jobs:
           	st := &floState{floServer: s}
           	proto := stamps.StampProtoTypeTLS
           	switch s.Proto {
-          	case "DoT":
-          		st.own = &floDoT{server: &st.floServer}
-          	case "DoQ":
-          		st.own = &floDoQ{server: &st.floServer}
-          	case "DoH", "DoH3":
-          		if u, err := url.Parse(s.URL); err != nil || u.Host == "" || u.Scheme != "https" {
-          			return nil, fmt.Errorf("URL invalide : %s", s.URL)
+          	case "DoT", "DoQ", "DoH", "DoH3":
+          		own, err := st.upstream(&st.floServer)
+          		if err != nil {
+          			return nil, err
           		}
-          		proto = stamps.StampProtoTypeDoH
-          		doh := &floDoH{server: &st.floServer, h3: s.Proto == "DoH3"}
-          		if doh.h3 {
-          			doh.tcp = &floDoH{server: &st.floServer}
+          		st.own = own
+          		if alt, ok := s.mobile(); ok {
+          			st.alt = alt
+          			if st.cell, err = st.upstream(&st.alt); err != nil {
+          				return nil, err
+          			}
           		}
-          		st.own = doh
           	case "DNSCrypt", "ODoH":
           		stamp, err := stamps.NewServerStampFromString(strings.TrimSpace(s.Stamp))
           		if err != nil {
@@ -3287,6 +4146,74 @@ jobs:
           	}
           	st.pick = &ServerInfo{Proto: proto, Name: s.ID, Timeout: timeout, rtt: ewma.NewMovingAverage(RTTEwmaDecay)}
           	return st, nil
+          }
+
+          // mobile rend le serveur avec son protocole en réseau mobile, s'il en a un autre.
+          func (s floServer) mobile() (floServer, bool) {
+          	proto := s.MobileProto
+          	usesURL, wasURL := strings.HasPrefix(proto, "DoH"), strings.HasPrefix(s.Proto, "DoH")
+          	if proto == "" || proto == s.Proto || !slices.Contains([]string{"DoH", "DoH3", "DoT", "DoQ"}, proto) {
+          		return s, false
+          	}
+          	s.Proto = proto
+          	if usesURL == wasURL {
+          		return s, true
+          	}
+          	s.Port = 0
+          	if usesURL {
+          		s.URL = "https://" + s.Host + "/dns-query"
+          	} else if u, err := url.Parse(s.URL); err == nil {
+          		s.Host = u.Hostname()
+          	}
+          	return s, true
+          }
+
+          func (st *floState) upstream(s *floServer) (floUpstream, error) {
+          	switch s.Proto {
+          	case "DoT":
+          		return &floDoT{server: s}, nil
+          	case "DoQ":
+          		return &floDoQ{server: s}, nil
+          	}
+          	if u, err := url.Parse(s.URL); err != nil || u.Host == "" || u.Scheme != "https" {
+          		return nil, fmt.Errorf("URL invalide : %s", s.URL)
+          	}
+          	note := func(proto string, start time.Time, err error) {
+          		if st.note != nil {
+          			st.note(proto, start, err)
+          		}
+          	}
+          	doh := &floDoH{server: s, h3: s.Proto == "DoH3", note: note}
+          	if doh.h3 {
+          		doh.tcp = &floDoH{server: s, note: note}
+          	}
+          	return doh, nil
+          }
+
+          // up rend la connexion à utiliser sur le réseau en cours, nil pour DNSCrypt et ODoH.
+          func (st *floState) up() floUpstream {
+          	if st.cell != nil && st.onCell.Load() {
+          		return st.cell
+          	}
+          	return st.own
+          }
+
+          func (st *floState) proto() string {
+          	if st.cell != nil && st.onCell.Load() {
+          		return st.alt.Proto
+          	}
+          	return st.Proto
+          }
+
+          // dohs rend les connexions DoH et DoH3 du serveur, tous réseaux confondus.
+          func (st *floState) dohs() []*floDoH {
+          	var out []*floDoH
+          	for _, u := range []floUpstream{st.own, st.cell} {
+          		if doh, ok := u.(*floDoH); ok {
+          			out = append(out, doh)
+          		}
+          	}
+          	return out
           }
 
           // prepare récupère le certificat DNSCrypt ou la configuration ODoH à la première utilisation, puis toutes les 3 heures.
@@ -3316,10 +4243,14 @@ jobs:
 
           func (st *floState) exchange(proxy *Proxy, ps *PluginsState, query []byte, timeout time.Duration) ([]byte, error) {
           	q := append(make([]byte, 0, len(query)+64), query...)
-          	if st.own != nil {
+          	start := time.Now()
+          	if up := st.up(); up != nil {
           		id := TransactionID(q)
           		SetTransactionID(q, 0)
-          		response, err := st.own.exchange(q, timeout)
+          		response, err := up.exchange(q, timeout)
+          		if _, counted := up.(*floDoH); !counted && st.note != nil {
+          			st.note(st.proto(), start, err)
+          		}
           		if err != nil {
           			return nil, err
           		}
@@ -3333,7 +4264,11 @@ jobs:
           	if err != nil {
           		return nil, err
           	}
-          	return handleDNSExchange(proxy, info, ps, q, proxy.xTransport.mainProto)
+          	response, err := handleDNSExchange(proxy, info, ps, q, proxy.xTransport.mainProto)
+          	if st.note != nil {
+          		st.note(st.Proto, start, err)
+          	}
+          	return response, err
           }
 
           func floStart(raw []byte) error {
@@ -3350,23 +4285,36 @@ jobs:
           	if err != nil {
           		return err
           	}
+          	if old := flo.Load(); old != nil {
+          		old.stats.save(true)
+          	}
           	e := &floEngine{
           		cfg: cfg, proxy: proxy, timeout: proxy.timeout, probeEvery: 15 * time.Second,
-          		online: true, started: time.Now(), stop: make(chan struct{}),
+          		online: true, started: time.Now(), stop: make(chan struct{}), stats: floLoadStats(cfg.Dir),
           	}
+          	if !cfg.BlockStats {
+          		e.stats.dropNames()
+          	}
+          	for _, s := range cfg.Services {
+          		e.services = append(e.services, floServiceList(s))
+          	}
+          	e.loadLift()
+          	e.loadUpdate()
           	for _, s := range cfg.Servers {
           		st, err := floNewState(proxy, s, proxy.timeout)
           		if err != nil {
           			e.event("Erreur", s.Name+" est ignoré", err.Error())
           			continue
           		}
-          		if doh, ok := st.own.(*floDoH); ok {
-          			doh.onSwitch = func(err error) {
+          		st.note = func(proto string, start time.Time, err error) { e.note(st.ID, proto, start, err) }
+          		for _, doh := range st.dohs() {
+          			doh.onSwitch = func(err error, next time.Duration) {
           				if err == nil {
           					e.event("Protocole", st.Name+" repasse en DoH3", "DoH3 répond de nouveau")
           					return
           				}
-          				e.event("Protocole", st.Name+" continue en DoH", "DoH3 ne passe pas sur ce réseau : "+floReason(err))
+          				e.event("Protocole", st.Name+" continue en DoH",
+          					fmt.Sprintf("DoH3 ne passe pas : %s. Nouvel essai dans %d min", floReason(err), int(next.Minutes())))
           			}
           		}
           		e.servers = append(e.servers, st)
@@ -3387,6 +4335,7 @@ jobs:
           	proxy.StartProxy()
           	go e.recoverLoop()
           	go e.listLoop()
+          	go e.updateLoop()
           	go e.serve()
           	return nil
           }
@@ -3395,6 +4344,7 @@ jobs:
           	if e := flo.Swap(nil); e != nil {
           		close(e.stop)
           		e.saveEvents()
+          		e.stats.save(true)
           	}
           }
 
@@ -3495,7 +4445,7 @@ jobs:
           // ask interroge un serveur. Sans réponse à mi-délai, le serveur est contrôlé sur une connexion neuve ; s'il est vivant,
           // l'ancienne connexion était morte et la question repart aussitôt.
           func (e *floEngine) ask(i int, st *floState, ps *PluginsState, query []byte, start time.Time) ([]byte, error) {
-          	if st.own == nil {
+          	if st.up() == nil {
           		suspicion := time.AfterFunc(e.timeout/2, func() { e.check(i, start) })
           		defer suspicion.Stop()
           		return st.exchange(e.proxy, ps, query, e.timeout)
@@ -3544,6 +4494,10 @@ jobs:
           }
 
           // check dit si le serveur en service répond encore, sur une connexion neuve. S'il est muet alors qu'un autre
+          FIN
+      - name: Moteur, partie 2
+        run: |
+          cat >> Engine/flo_engine.go <<'FIN'
           // répond, cet autre prend le relais. Si personne ne répond, c'est le réseau : rien ne bascule.
           func (e *floEngine) check(i int, since time.Time) bool {
           	e.checkMu.Lock()
@@ -3597,7 +4551,7 @@ jobs:
           		st.rtt = st.rtt*0.8 + float64(ms)*0.2
           	}
           	if e.allDown {
-          		e.allDown = false
+          		e.allDown, e.incident, e.alerted = false, time.Time{}, false
           		e.eventLocked("Rétabli", "La connexion est revenue", st.Name+" a répondu en "+strconv.FormatInt(ms, 10)+" ms")
           	}
           	if e.announce && i == e.current {
@@ -3631,16 +4585,19 @@ jobs:
           	if next < 0 {
           		e.current, e.announce, e.allDownAt = 0, false, time.Now()
           		if !e.allDown {
-          			e.allDown = true
+          			e.allDown, e.incident, e.alerted = true, time.Now(), false
           			e.eventLocked("Panne", "Aucun serveur ne répond", floReason(errs[i]))
           		}
           		return
           	}
           	detail := floReason(errs[i])
-          	if e.servers[i].Proto == "DoH3" {
+          	if e.servers[i].proto() == "DoH3" {
           		detail += ", en DoH3 et en DoH"
           	}
           	e.eventLocked("Panne", e.servers[i].Name+" ne répond plus", detail)
+          	if e.current == 0 || e.allDown {
+          		e.incident, e.alerted = time.Now(), false
+          	}
           	e.current, e.announce = next, true
           }
 
@@ -3650,10 +4607,6 @@ jobs:
           	}
           	var netErr net.Error
           	if errors.As(err, &netErr) && netErr.Timeout() || errors.Is(err, os.ErrDeadlineExceeded) {
-          FIN
-      - name: Moteur, partie 2
-        run: |
-          cat >> Engine/flo_engine.go <<'FIN'
           		return "Délai dépassé"
           	}
           	message := err.Error()
@@ -3685,8 +4638,10 @@ jobs:
           	e.proxy.udpConnPool.Close()
           	e.proxy.xTransport.transport.CloseIdleConnections()
           	for _, st := range e.servers {
-          		if st.own != nil {
-          			st.own.reset()
+          		for _, up := range []floUpstream{st.own, st.cell} {
+          			if up != nil {
+          				up.reset()
+          			}
           		}
           	}
           }
@@ -3716,11 +4671,13 @@ jobs:
           		}
           		if !idle {
           			for _, st := range e.servers {
-          				if doh, ok := st.own.(*floDoH); ok {
+          				if doh, ok := st.up().(*floDoH); ok {
           					doh.retryH3(floRootQuery().Data, e.timeout)
           				}
           			}
+          			e.watch()
           		}
+          		e.stats.save(false)
           	}
           }
 
@@ -3746,6 +4703,9 @@ jobs:
           	st.down = false
           	if e.cfg.ReturnToFirst && i < e.current {
           		e.current, e.announce = i, false
+          		if i == 0 {
+          			e.incident, e.alerted = time.Time{}, false
+          		}
           		e.eventLocked("Rétabli", "Retour sur "+st.Name, "3 tests réussis de suite")
           	}
           }
@@ -3764,7 +4724,7 @@ jobs:
           	ps := NewPluginsState(proxy, "local_doh", nil, proxy.xTransport.mainProto, time.Now())
           	ps.questionMsg = msg
           	ps.sessionData["flo_quiet"] = true
-          	if st.own == nil {
+          	if st.up() == nil {
           		if _, err := st.prepare(proxy); err != nil {
           			return 0, err
           		}
@@ -3772,7 +4732,7 @@ jobs:
           	start := time.Now()
           	var response []byte
           	var err error
-          	if doh, ok := st.own.(*floDoH); ok {
+          	if doh, ok := st.up().(*floDoH); ok {
           		response, err = doh.race(msg.Data, timeout, 0) // contrôle : HTTP/3 et HTTP/2 ensemble
           	} else {
           		response, err = st.exchange(proxy, &ps, msg.Data, timeout)
@@ -3792,6 +4752,11 @@ jobs:
           	changed := iface != e.iface || ssid != e.ssid
           	previous := e.iface
           	e.iface, e.ssid, e.online = iface, ssid, iface != "none"
+          	if e.online {
+          		for _, st := range e.servers {
+          			st.onCell.Store(iface == "cellular")
+          		}
+          	}
           	e.allDownAt = time.Time{} // nouveau réseau : on réessaie tout de suite
           	e.rule, e.excluded = "", nil
           	for _, r := range e.cfg.Rules {
@@ -3823,7 +4788,10 @@ jobs:
           	e.mu.Unlock()
           	if reopen {
           		for _, st := range e.servers {
-          			if doh, ok := st.own.(*floDoH); ok {
+          			if !changed {
+          				break // simple réveil : DoH3 garde son délai avant le prochain essai
+          			}
+          			for _, doh := range st.dohs() {
           				doh.useH3()
           			}
           		}
@@ -3910,8 +4878,8 @@ jobs:
           		} else if i == e.current {
           			s = "current"
           		}
-          		proto := st.Proto
-          		if doh, ok := st.own.(*floDoH); ok && doh.h3 && doh.overTCP() {
+          		proto := st.proto()
+          		if doh, ok := st.up().(*floDoH); ok && doh.h3 && doh.overTCP() {
           			proto = "DoH"
           		}
           		servers[i] = floServerState{ID: st.ID, State: s, Ms: int64(st.rtt), Proto: proto}
@@ -3929,29 +4897,35 @@ jobs:
           			entries += len(l.hashes)
           		}
           	}
+          	latest := ""
+          	if floNewer(e.update.Latest, AppVersion) {
+          		latest = e.update.Latest
+          	}
           	var memory runtime.MemStats
           	runtime.ReadMemStats(&memory)
           	return map[string]any{
           		"memory": memory.Sys - memory.HeapReleased, "servers": servers, "samples": append([]floSample{}, e.samples...),
           		"total": e.total, "cached": e.cached, "blocked": e.blocked, "started": e.started.Unix(),
           		"iface": e.iface, "ssid": e.ssid, "rule": e.rule, "allDown": e.allDown, "last": last,
-          		"filterEntries": entries, "engine": AppVersion,
+          		"filterEntries": entries, "engine": AppVersion, "pausedUntil": e.lift.Until, "update": latest,
           	}
           }
 
           // Commandes de l'appli, en JSON.
           func floCommand(raw []byte) []byte {
           	var cmd struct {
-          		Cmd    string    `json:"cmd"`
-          		Iface  string    `json:"iface"`
-          		SSID   string    `json:"ssid"`
-          		Moved  bool      `json:"moved"`
-          		Path   string    `json:"path"`
-          		Stamp  string    `json:"stamp"`
-          		Port   int       `json:"port"`
-          		Token  string    `json:"token"`
-          		Action string    `json:"action"`
-          		Config floConfig `json:"config"`
+          		Cmd     string    `json:"cmd"`
+          		Iface   string    `json:"iface"`
+          		SSID    string    `json:"ssid"`
+          		Moved   bool      `json:"moved"`
+          		Path    string    `json:"path"`
+          		Stamp   string    `json:"stamp"`
+          		Port    int       `json:"port"`
+          		Token   string    `json:"token"`
+          		Action  string    `json:"action"`
+          		Domain  string    `json:"domain"`
+          		Minutes int       `json:"minutes"`
+          		Config  floConfig `json:"config"`
           	}
           	reply := func(v any) []byte {
           		out, err := json.Marshal(v)
@@ -3971,11 +4945,17 @@ jobs:
           		}
           		return reply(map[string]any{"ms": ms})
           	case "remote":
-          		out, err := floRemote(cmd.Port, cmd.Token, cmd.Action)
+          		out, err := floRemote(cmd.Port, floRequest{cmd.Token, cmd.Action, cmd.Domain, cmd.Minutes})
           		if err != nil {
           			return reply(map[string]any{"error": err.Error()})
           		}
           		return out
+          	case "latest": // demandé depuis l'appli
+          		latest, err := floLatest()
+          		if err != nil {
+          			return reply(map[string]any{"error": floReason(err)})
+          		}
+          		return reply(map[string]any{"latest": latest, "newer": floNewer(latest, AppVersion)})
           	case "stamp":
           		s, err := floServerFromStamp(cmd.Stamp)
           		if err != nil {
@@ -3998,9 +4978,24 @@ jobs:
           		return reply(map[string]any{"events": append([]floEvent{}, e.events...), "queries": append([]floQuery{}, e.queries...)})
           	case "clear":
           		e.mu.Lock()
-          		e.events, e.queries = nil, nil
+          		e.events, e.queries, e.recent = nil, nil, nil
           		e.mu.Unlock()
           		e.saveEvents()
+          		return reply(map[string]bool{"ok": true})
+          	case "stats":
+          		return reply(e.stats.report())
+          	case "clearStats":
+          		e.stats.clear()
+          		return reply(map[string]bool{"ok": true})
+          	case "recent":
+          		e.mu.Lock()
+          		defer e.mu.Unlock()
+          		return reply(map[string]any{"recent": append([]floRecent{}, e.recentLocked()...)})
+          	case "pause":
+          		e.pause(cmd.Minutes)
+          		return reply(map[string]bool{"ok": true})
+          	case "allow":
+          		e.allow(cmd.Domain, cmd.Minutes)
           		return reply(map[string]bool{"ok": true})
           	case "network":
           		e.network(cmd.Iface, cmd.SSID, cmd.Moved)
@@ -4365,11 +5360,17 @@ jobs:
           	triedAt   time.Time     // dernier essai de HTTP/3
           	typical   time.Duration // durée habituelle d'une réponse HTTP/3
           	verifying bool
-          	onSwitch  func(err error) // HTTP/3 abandonné (err) ou retrouvé (nil)
+          	step      int                                 // rang dans floH3Steps
+          	backAt    time.Time                           // dernier retour à HTTP/3
+          	onSwitch  func(err error, next time.Duration) // HTTP/3 abandonné (err) ou retrouvé (nil)
+          	note      func(proto string, start time.Time, err error)
           }
 
-          // Tant que HTTP/3 ne passe pas, il est réessayé à cet intervalle, seulement si le DNS sert.
-          var floH3Retry = time.Minute
+          // Attente avant de réessayer HTTP/3, seulement si le DNS sert. Elle s'allonge quand il décroche à répétition.
+          var floH3Steps = []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute}
+
+          // Un HTTP/3 qui a tenu plus longtemps repart de la première attente.
+          const floH3Stable = 10 * time.Minute
 
           func (d *floDoH) get() http.RoundTripper {
           	d.mu.Lock()
@@ -4423,7 +5424,7 @@ jobs:
           // useH3 remet HTTP/3 en premier : il passe de nouveau, ou le réseau a changé.
           func (d *floDoH) useH3() {
           	d.mu.Lock()
-          	d.onTCP = false
+          	d.onTCP, d.step, d.backAt = false, 0, time.Time{}
           	d.mu.Unlock()
           }
 
@@ -4531,16 +5532,24 @@ jobs:
           	_, err := d.postH3(query, timeout)
           	d.mu.Lock()
           	d.verifying, d.onTCP, d.triedAt = false, err != nil, time.Now()
+          	if err != nil {
+          		if !d.backAt.IsZero() && time.Since(d.backAt) < floH3Stable {
+          			d.step = min(d.step+1, len(floH3Steps)-1)
+          		} else {
+          			d.step = 0
+          		}
+          	}
+          	next := floH3Steps[d.step]
           	d.mu.Unlock()
           	if err != nil && d.onSwitch != nil {
-          		d.onSwitch(err)
+          		d.onSwitch(err, next)
           	}
           }
 
           // retryH3 réessaie HTTP/3, le protocole choisi, et le reprend dès qu'il répond.
           func (d *floDoH) retryH3(query []byte, timeout time.Duration) {
           	d.mu.Lock()
-          	due := d.onTCP && time.Since(d.triedAt) >= floH3Retry
+          	due := d.onTCP && time.Since(d.triedAt) >= floH3Steps[d.step]
           	if due {
           		d.triedAt = time.Now()
           	}
@@ -4549,12 +5558,16 @@ jobs:
           		return
           	}
           	d.drop()
-          	if _, err := d.postH3(query, timeout); err != nil {
-          		return
+          	_, err := d.postH3(query, timeout)
+          	d.mu.Lock()
+          	if err != nil {
+          		d.step = min(d.step+1, len(floH3Steps)-1)
+          	} else {
+          		d.onTCP, d.backAt = false, time.Now()
           	}
-          	d.useH3()
-          	if d.onSwitch != nil {
-          		d.onSwitch(nil)
+          	d.mu.Unlock()
+          	if err == nil && d.onSwitch != nil {
+          		d.onSwitch(nil, 0)
           	}
           }
 
@@ -4579,7 +5592,17 @@ jobs:
           	}
           }
 
-          func (d *floDoH) post(query []byte, timeout time.Duration) ([]byte, error) {
+          func (d *floDoH) post(query []byte, timeout time.Duration) (response []byte, err error) {
+          	if d.note != nil {
+          		start := time.Now()
+          		defer func() {
+          			proto := "DoH"
+          			if d.h3 {
+          				proto = "DoH3"
+          			}
+          			d.note(proto, start, err)
+          		}()
+          	}
           	ctx, cancel := context.WithTimeout(context.Background(), timeout)
           	defer cancel()
           	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.server.URL, bytes.NewReader(query))
@@ -4755,6 +5778,15 @@ jobs:
           	}
           }
 
+          func floServiceList(s floService) floHashList {
+          	list := floHashList{name: s.Name}
+          	for _, d := range floDomains(s.Domains) {
+          		list.hashes = append(list.hashes, floHash(d))
+          	}
+          	slices.Sort(list.hashes)
+          	return list
+          }
+
           // floLine accepte les formats « domaine », « *.domaine », « 0.0.0.0 domaine » et « ||domaine^ ».
           func floLine(line string) string {
           	line = strings.TrimSpace(line)
@@ -4851,29 +5883,7 @@ jobs:
 
           // download résout l'hôte de la liste avec nos propres serveurs, pas avec ceux de l'opérateur.
           func (e *floEngine) download(l floList) error {
-          	dialer := &net.Dialer{Timeout: 10 * time.Second}
-          	transport := &http.Transport{
-          		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-          			host, port, err := net.SplitHostPort(addr)
-          			if err != nil {
-          				return nil, err
-          			}
-          			if net.ParseIP(host) != nil {
-          				return dialer.DialContext(ctx, network, addr)
-          			}
-          			ips := append(floLookup(host, dns.TypeA), floLookup(host, dns.TypeAAAA)...)
-          			lastErr := errors.New("adresse introuvable : " + host)
-          			for _, ip := range ips {
-          				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-          				if err == nil {
-          					return conn, nil
-          				}
-          				lastErr = err
-          			}
-          			return nil, lastErr
-          		},
-          		TLSClientConfig: floTLS(""), ForceAttemptHTTP2: true,
-          	}
+          	transport := floTransport()
           	defer transport.CloseIdleConnections()
           	client := http.Client{Transport: transport, Timeout: 2 * time.Minute}
           	resp, err := client.Get(l.URL)
@@ -4967,6 +5977,11 @@ jobs:
           }
 
           func (e *floEngine) blockedBy(name string) string {
+          	for i := range e.services {
+          		if e.services[i].match(name) {
+          			return e.services[i].name
+          		}
+          	}
           	lists := e.lists.Load()
           	if lists == nil {
           		return ""
@@ -5005,6 +6020,9 @@ jobs:
           			ps.returnCode = PluginsReturnCodeForward
           			return nil
           		}
+          	}
+          	if p.e.lifted(ps.qName) {
+          		ps.sessionData["whitelisted"] = true // respecté aussi par les filtres de dnscrypt-proxy
           	}
           	if ps.sessionData["whitelisted"] != nil {
           		return nil
@@ -5099,6 +6117,10 @@ jobs:
           	if source != "" {
           		q.Source = source
           	}
+          	if q.Status == "blocked" {
+          		e.addRecentLocked(q.Name, q.Source)
+          	}
+          	e.stats.count(q.Status, q.Name, e.cfg.BlockStats)
           	if !e.cfg.LogQueries {
           		return nil
           	}
@@ -5210,11 +6232,11 @@ jobs:
           			return nil, errors.New("serveur DoH sans nom de domaine, non pris en charge")
           		}
           		s.Proto, s.Name = "DoH", host
-          FIN
-          cat >> Engine/flo_filter.go <<'FIN'
           		u := url.URL{Scheme: "https", Host: host, Path: stamp.Path}
           		if port != 0 && port != 443 {
           			u.Host = net.JoinHostPort(host, strconv.Itoa(port))
+          FIN
+          cat >> Engine/flo_filter.go <<'FIN'
           			s.Port = port
           		}
           		s.URL = u.String()
@@ -5231,6 +6253,528 @@ jobs:
           FIN
       - name: Moteur, partie 5
         run: |
+          cat > Engine/flo_stats.go <<'FIN'
+          package main
+
+          // Fiabilité par serveur, protocole et réseau, compteurs par jour, blocages récents, pause des filtres, alertes.
+
+          import (
+          	"encoding/json"
+          	"os"
+          	"path/filepath"
+          	"slices"
+          	"strings"
+          	"sync"
+          	"sync/atomic"
+          	"time"
+          )
+
+          const (
+          	floStatsDays  = 7
+          	floStatsNames = 300
+          	floStatsSave  = 5 * time.Minute
+          	floRecentKeep = 10 * time.Minute
+          	floRecentMax  = 60
+          )
+
+          type floHealth struct {
+          	Day    string `json:"day"`
+          	Server string `json:"server"`
+          	Proto  string `json:"proto"`
+          	Iface  string `json:"iface"`
+          	OK     int64  `json:"ok"`
+          	Fail   int64  `json:"fail"`
+          	Ms     int64  `json:"ms"` // somme, pour la moyenne
+          }
+
+          type floDay struct {
+          	Day     string           `json:"day"`
+          	Total   int64            `json:"total"`
+          	Cached  int64            `json:"cached"`
+          	Blocked int64            `json:"blocked"`
+          	Names   map[string]int64 `json:"names,omitempty"`
+          }
+
+          type floPending struct {
+          	health floHealth
+          	at     time.Time
+          }
+
+          type floStats struct {
+          	mu      sync.Mutex
+          	path    string
+          	health  []*floHealth
+          	days    []*floDay
+          	pending []floPending
+          	lastOK  time.Time
+          	dirty   bool
+          	savedAt time.Time
+          }
+
+          type floStatsFile struct {
+          	Health []*floHealth `json:"health"`
+          	Days   []*floDay    `json:"days"`
+          }
+
+          func floToday() string { return time.Now().Format(time.DateOnly) }
+
+          func floLoadStats(dir string) *floStats {
+          	s := &floStats{path: filepath.Join(dir, "stats.json"), savedAt: time.Now()}
+          	var file floStatsFile
+          	if raw, err := os.ReadFile(s.path); err == nil && json.Unmarshal(raw, &file) == nil {
+          		s.health, s.days = file.Health, file.Days
+          	}
+          	s.trim()
+          	return s
+          }
+
+          func (s *floStats) trim() {
+          	oldest := time.Now().AddDate(0, 0, 1-floStatsDays).Format(time.DateOnly)
+          	s.health = slices.DeleteFunc(s.health, func(h *floHealth) bool { return h == nil || h.Day < oldest })
+          	s.days = slices.DeleteFunc(s.days, func(d *floDay) bool { return d == nil || d.Day < oldest })
+          }
+
+          func (s *floStats) add(h floHealth) {
+          	for _, old := range s.health {
+          		if old.Day == h.Day && old.Server == h.Server && old.Proto == h.Proto && old.Iface == h.Iface {
+          			old.OK += h.OK
+          			old.Fail += h.Fail
+          			old.Ms += h.Ms
+          			s.dirty = true
+          			return
+          		}
+          	}
+          	s.trim()
+          	s.health = append(s.health, &h)
+          	s.dirty = true
+          }
+
+          // note compte un essai. Un échec n'est retenu que si le réseau marchait : une autre réponse est arrivée pendant ou juste après.
+          func (s *floStats) note(server, proto, iface string, start time.Time, err error) {
+          	now := time.Now()
+          	h := floHealth{Day: floToday(), Server: server, Proto: proto, Iface: iface}
+          	s.mu.Lock()
+          	defer s.mu.Unlock()
+          	if err == nil {
+          		h.OK, h.Ms = 1, max(1, now.Sub(start).Milliseconds())
+          		s.lastOK = now
+          		for _, p := range s.pending {
+          			if now.Sub(p.at) < 10*time.Second {
+          				s.add(p.health)
+          			}
+          		}
+          		s.pending = s.pending[:0]
+          		s.add(h)
+          		return
+          	}
+          	h.Fail = 1
+          	if s.lastOK.After(start) {
+          		s.add(h)
+          	} else if len(s.pending) < 100 {
+          		s.pending = append(s.pending, floPending{h, now})
+          	}
+          }
+
+          func (s *floStats) count(status, name string, keepName bool) {
+          	s.mu.Lock()
+          	defer s.mu.Unlock()
+          	today := floToday()
+          	if n := len(s.days); n == 0 || s.days[n-1].Day != today {
+          		s.trim()
+          		s.days = append(s.days, &floDay{Day: today})
+          	}
+          	d := s.days[len(s.days)-1]
+          	d.Total++
+          	s.dirty = true
+          	switch status {
+          	case "cache":
+          		d.Cached++
+          	case "blocked":
+          		d.Blocked++
+          		if !keepName {
+          			return
+          		}
+          		if d.Names == nil {
+          			d.Names = map[string]int64{}
+          		}
+          		if _, known := d.Names[name]; known || len(d.Names) < floStatsNames {
+          			d.Names[name]++
+          		}
+          	}
+          }
+
+          func (s *floStats) save(force bool) {
+          	s.mu.Lock()
+          	defer s.mu.Unlock()
+          	if !s.dirty || !force && time.Since(s.savedAt) < floStatsSave {
+          		return
+          	}
+          	s.dirty, s.savedAt = false, time.Now()
+          	if raw, err := json.Marshal(floStatsFile{s.health, s.days}); err == nil {
+          		_ = os.WriteFile(s.path, raw, 0o600)
+          	}
+          }
+
+          func (s *floStats) clear() {
+          	s.mu.Lock()
+          	s.health, s.days, s.pending, s.dirty = nil, nil, nil, true
+          	s.mu.Unlock()
+          	s.save(true)
+          }
+
+          func (s *floStats) dropNames() {
+          	s.mu.Lock()
+          	defer s.mu.Unlock()
+          	for _, d := range s.days {
+          		if d.Names != nil {
+          			d.Names, s.dirty = nil, true
+          		}
+          	}
+          }
+
+          type floTop struct {
+          	Name  string `json:"name"`
+          	Count int64  `json:"count"`
+          }
+
+          func (s *floStats) report() map[string]any {
+          	s.mu.Lock()
+          	defer s.mu.Unlock()
+          	health, days, names := []floHealth{}, []floDay{}, map[string]int64{}
+          	for _, h := range s.health {
+          		health = append(health, *h)
+          	}
+          	for _, d := range s.days {
+          		for name, n := range d.Names {
+          			names[name] += n
+          		}
+          		days = append(days, floDay{Day: d.Day, Total: d.Total, Cached: d.Cached, Blocked: d.Blocked})
+          	}
+          	top := []floTop{}
+          	for name, n := range names {
+          		top = append(top, floTop{name, n})
+          	}
+          	slices.SortFunc(top, func(a, b floTop) int {
+          		if a.Count != b.Count {
+          			return int(b.Count - a.Count)
+          		}
+          		return strings.Compare(a.Name, b.Name)
+          	})
+          	return map[string]any{"health": health, "days": days, "top": top[:min(len(top), 50)]}
+          }
+
+          // note est appelé par les connexions après chaque essai.
+          func (e *floEngine) note(server, proto string, start time.Time, err error) {
+          	e.mu.Lock()
+          	iface, skip := e.iface, !e.online
+          	e.mu.Unlock()
+          	if iface == "" || skip {
+          		return
+          	}
+          	e.stats.note(server, proto, iface, start, err)
+          }
+
+          // --- Blocages récents, gardés en mémoire seulement
+
+          type floRecent struct {
+          	T      int64  `json:"t"`
+          	Name   string `json:"name"`
+          	Source string `json:"source"`
+          }
+
+          func (e *floEngine) recentLocked() []floRecent {
+          	oldest := time.Now().Add(-floRecentKeep).Unix()
+          	e.recent = slices.DeleteFunc(e.recent, func(r floRecent) bool { return r.T < oldest })
+          	return e.recent
+          }
+
+          func (e *floEngine) addRecentLocked(name, source string) {
+          	e.recent = slices.DeleteFunc(e.recentLocked(), func(r floRecent) bool { return r.Name == name })
+          	e.recent = append(e.recent, floRecent{time.Now().Unix(), name, source})
+          	if len(e.recent) > floRecentMax {
+          		e.recent = slices.Clone(e.recent[len(e.recent)-floRecentMax:])
+          	}
+          }
+
+          // --- Pause des filtres et domaines débloqués pour un temps
+
+          type floLift struct {
+          	Until   int64            `json:"until"`   // pause de tous les filtres
+          	Domains map[string]int64 `json:"domains"` // domaine et ses sous-domaines
+          }
+
+          func (e *floEngine) liftPath() string { return filepath.Join(e.cfg.Dir, "pause.json") }
+
+          func (e *floEngine) loadLift() {
+          	if raw, err := os.ReadFile(e.liftPath()); err == nil {
+          		_ = json.Unmarshal(raw, &e.lift)
+          	}
+          }
+
+          func (e *floEngine) saveLiftLocked() {
+          	now := time.Now().Unix()
+          	for name, until := range e.lift.Domains {
+          		if until <= now {
+          			delete(e.lift.Domains, name)
+          		}
+          	}
+          	if raw, err := json.Marshal(e.lift); err == nil {
+          		_ = os.WriteFile(e.liftPath(), raw, 0o600)
+          	}
+          }
+
+          func (e *floEngine) pause(minutes int) {
+          	e.mu.Lock()
+          	defer e.mu.Unlock()
+          	e.lift.Until = 0
+          	if minutes > 0 {
+          		e.lift.Until = time.Now().Add(time.Duration(min(minutes, 24*60)) * time.Minute).Unix()
+          		e.eventLocked("Filtres", "Filtres en pause", "Jusqu'à "+time.Unix(e.lift.Until, 0).Format("15:04"))
+          	} else {
+          		e.eventLocked("Filtres", "Filtres réactivés", "")
+          	}
+          	e.saveLiftLocked()
+          }
+
+          func (e *floEngine) allow(domain string, minutes int) {
+          	domains := floDomains([]string{domain})
+          	if len(domains) == 0 || minutes <= 0 {
+          		return
+          	}
+          	e.mu.Lock()
+          	defer e.mu.Unlock()
+          	if e.lift.Domains == nil {
+          		e.lift.Domains = map[string]int64{}
+          	}
+          	e.lift.Domains[domains[0]] = time.Now().Add(time.Duration(min(minutes, 24*60)) * time.Minute).Unix()
+          	e.recent = slices.DeleteFunc(e.recent, func(r floRecent) bool {
+          		return r.Name == domains[0] || strings.HasSuffix(r.Name, "."+domains[0])
+          	})
+          	e.saveLiftLocked()
+          }
+
+          // lifted dit si les filtres sont levés pour ce nom.
+          func (e *floEngine) lifted(name string) bool {
+          	e.mu.Lock()
+          	defer e.mu.Unlock()
+          	now := time.Now().Unix()
+          	if e.lift.Until > now {
+          		return true
+          	}
+          	for domain, until := range e.lift.Domains {
+          		if until > now && (name == domain || strings.HasSuffix(name, "."+domain)) {
+          			return true
+          		}
+          	}
+          	return false
+          }
+
+          // --- Alertes
+
+          var (
+          	floNotice     atomic.Pointer[func(title, body string)]
+          	floDownAlert  = time.Minute
+          	floRelayAlert = 10 * time.Minute
+          )
+
+          // watch prévient une seule fois par incident, et seulement s'il dure.
+          func (e *floEngine) watch() {
+          	send := floNotice.Load()
+          	if send == nil || !e.cfg.Notify {
+          		return
+          	}
+          	e.mu.Lock()
+          	title, body := "", ""
+          	switch {
+          	case !e.online || e.incident.IsZero() || e.alerted:
+          	case e.allDown && time.Since(e.incident) >= floDownAlert:
+          		title, body = "Aucun serveur DNS ne répond", "FloDNS continue d'essayer. Internet peut sembler coupé."
+          	case !e.allDown && e.current > 0 && time.Since(e.incident) >= floRelayAlert:
+          		title, body = e.servers[0].Name+" ne répond plus", e.servers[e.current].Name+" assure le relais."
+          	}
+          	if title != "" {
+          		e.alerted = true
+          	}
+          	e.mu.Unlock()
+          	if title != "" {
+          		(*send)(title, body)
+          	}
+          }
+          FIN
+          cat > Engine/flo_update.go <<'FIN'
+          package main
+
+          // Recherche d'une nouvelle version de dnscrypt-proxy. Rien n'est envoyé : une simple lecture de la page des versions.
+
+          import (
+          	"context"
+          	"encoding/json"
+          	"errors"
+          	"fmt"
+          	"net"
+          	"net/http"
+          	"net/url"
+          	"os"
+          	"path"
+          	"path/filepath"
+          	"strconv"
+          	"strings"
+          	"time"
+
+          	"codeberg.org/miekg/dns"
+          )
+
+          var (
+          	floReleases    = "https://github.com/DNSCrypt/dnscrypt-proxy/releases/latest"
+          	floUpdateFirst = 2 * time.Minute
+          )
+
+          type floUpdate struct {
+          	CheckedAt int64  `json:"checkedAt"`
+          	Latest    string `json:"latest"`
+          	Told      string `json:"told"` // dernière version annoncée
+          }
+
+          // floTransport résout les hôtes avec nos propres serveurs, pas avec ceux de l'opérateur.
+          func floTransport() *http.Transport {
+          	dialer := &net.Dialer{Timeout: 10 * time.Second}
+          	return &http.Transport{
+          		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+          			host, port, err := net.SplitHostPort(addr)
+          			if err != nil {
+          				return nil, err
+          			}
+          			if net.ParseIP(host) != nil || flo.Load() == nil {
+          				return dialer.DialContext(ctx, network, addr) // dans l'appli, le DNS d'iOS passe déjà par le tunnel
+          			}
+          			ips := append(floLookup(host, dns.TypeA), floLookup(host, dns.TypeAAAA)...)
+          			lastErr := errors.New("adresse introuvable : " + host)
+          			for _, ip := range ips {
+          				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+          				if err == nil {
+          					return conn, nil
+          				}
+          				lastErr = err
+          			}
+          			return nil, lastErr
+          		},
+          		TLSClientConfig: floTLS(""), ForceAttemptHTTP2: true,
+          	}
+          }
+
+          // floVersion découpe « 2.1.22 » en nombres, nil si ce n'est pas une version stable.
+          func floVersion(text string) []int {
+          	var out []int
+          	for _, part := range strings.Split(strings.TrimPrefix(text, "v"), ".") {
+          		n, err := strconv.Atoi(part)
+          		if err != nil || n < 0 {
+          			return nil
+          		}
+          		out = append(out, n)
+          	}
+          	return out
+          }
+
+          func floNewer(latest, installed string) bool {
+          	a, b := floVersion(latest), floVersion(installed)
+          	if a == nil || b == nil {
+          		return false
+          	}
+          	for i := range max(len(a), len(b)) {
+          		x, y := 0, 0
+          		if i < len(a) {
+          			x = a[i]
+          		}
+          		if i < len(b) {
+          			y = b[i]
+          		}
+          		if x != y {
+          			return x > y
+          		}
+          	}
+          	return false
+          }
+
+          // floLatest lit la version vers laquelle GitHub redirige, sans suivre la redirection.
+          func floLatest() (string, error) {
+          	transport := floTransport()
+          	defer transport.CloseIdleConnections()
+          	client := http.Client{
+          		Transport: transport, Timeout: 20 * time.Second,
+          		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+          	}
+          	req, err := http.NewRequest(http.MethodHead, floReleases, nil)
+          	if err != nil {
+          		return "", err
+          	}
+          	req.Header.Set("User-Agent", "FloDNS")
+          	resp, err := client.Do(req)
+          	if err != nil {
+          		return "", err
+          	}
+          	resp.Body.Close()
+          	location, err := url.Parse(resp.Header.Get("Location"))
+          	if err != nil || location.Path == "" {
+          		return "", fmt.Errorf("réponse inattendue de GitHub (HTTP %d)", resp.StatusCode)
+          	}
+          	version := path.Base(location.Path)
+          	if floVersion(version) == nil {
+          		return "", errors.New("version illisible : " + version)
+          	}
+          	return version, nil
+          }
+
+          func (e *floEngine) updatePath() string { return filepath.Join(e.cfg.Dir, "update.json") }
+
+          func (e *floEngine) loadUpdate() {
+          	if raw, err := os.ReadFile(e.updatePath()); err == nil {
+          		_ = json.Unmarshal(raw, &e.update)
+          	}
+          }
+
+          // updateLoop vérifie à la fréquence choisie.
+          func (e *floEngine) updateLoop() {
+          	if e.cfg.UpdateHours <= 0 {
+          		return
+          	}
+          	every := time.Duration(e.cfg.UpdateHours) * time.Hour
+          	wait := floUpdateFirst
+          	for {
+          		select {
+          		case <-e.stop:
+          			return
+          		case <-time.After(wait):
+          		}
+          		wait = 30 * time.Minute
+          		e.mu.Lock()
+          		due := e.online && time.Since(time.Unix(e.update.CheckedAt, 0)) >= every
+          		e.mu.Unlock()
+          		if !due {
+          			continue
+          		}
+          		if latest, err := floLatest(); err == nil {
+          			e.found(latest)
+          		}
+          	}
+          }
+
+          func (e *floEngine) found(latest string) {
+          	e.mu.Lock()
+          	e.update.CheckedAt, e.update.Latest = time.Now().Unix(), latest
+          	tell := floNewer(latest, AppVersion) && e.update.Told != latest
+          	if tell {
+          		e.update.Told = latest
+          		e.eventLocked("Mise à jour", "dnscrypt-proxy "+latest+" est disponible", "Relancer le build pour l'installer")
+          	}
+          	if raw, err := json.Marshal(e.update); err == nil {
+          		_ = os.WriteFile(e.updatePath(), raw, 0o600)
+          	}
+          	e.mu.Unlock()
+          	if send := floNotice.Load(); tell && send != nil && e.cfg.Notify {
+          		(*send)("Mise à jour disponible", "dnscrypt-proxy "+latest+" est sorti. Relancer le build de FloDNS pour l'installer.")
+          	}
+          }
+          FIN
           cat > Engine/flo_packet.go <<'FIN'
           package main
 
@@ -5331,8 +6875,10 @@ jobs:
           const floMaxFrame = 4 << 20
 
           type floRequest struct {
-          	Token  string `json:"token"`
-          	Action string `json:"action"`
+          	Token   string `json:"token"`
+          	Action  string `json:"action"`
+          	Domain  string `json:"domain"`
+          	Minutes int    `json:"minutes"`
           }
 
           func floWriteFrame(w io.Writer, data []byte) error {
@@ -5400,20 +6946,23 @@ jobs:
           		return
           	}
           	switch request.Action {
-          	case "state", "log", "clear":
-          		_ = floWriteFrame(conn, floCommand([]byte(`{"cmd":"`+request.Action+`"}`)))
+          	case "state", "log", "clear", "stats", "clearStats", "recent", "pause", "allow":
+          		command, err := json.Marshal(map[string]any{"cmd": request.Action, "domain": request.Domain, "minutes": request.Minutes})
+          		if err == nil {
+          			_ = floWriteFrame(conn, floCommand(command))
+          		}
           	}
           }
 
           // floRemote interroge, depuis l'appli, le moteur qui tourne dans l'extension.
-          func floRemote(port int, token, action string) ([]byte, error) {
+          func floRemote(port int, request floRequest) ([]byte, error) {
           	conn, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 2*time.Second)
           	if err != nil {
           		return nil, err
           	}
           	defer conn.Close()
           	_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
-          	raw, err := json.Marshal(floRequest{Token: token, Action: action})
+          	raw, err := json.Marshal(request)
           	if err != nil {
           		return nil, err
           	}
@@ -5423,6 +6972,8 @@ jobs:
           	return floReadFrame(conn, floMaxFrame)
           }
           FIN
+      - name: Moteur, partie 6
+        run: |
           cat > Engine/flo_export.go <<'FIN'
           package main
 
@@ -5430,6 +6981,8 @@ jobs:
           #include <stdint.h>
           #include <stdlib.h>
           typedef void (*flo_output)(const uint8_t *data, int32_t length);
+          typedef void (*flo_notice)(const char *title, const char *body);
+          static inline void flo_tell(flo_notice f, const char *title, const char *body) { f(title, body); }
           static inline void flo_call(flo_output f, const uint8_t *data, int32_t length) { f(data, length); }
           */
           import "C"
@@ -5457,6 +7010,17 @@ jobs:
           	floHandlePacket(C.GoBytes(unsafe.Pointer(data), C.int(length)), func(out []byte) {
           		C.flo_call(output, (*C.uint8_t)(unsafe.Pointer(&out[0])), C.int32_t(len(out)))
           	})
+          }
+
+          //export FloNotice
+          func FloNotice(notice C.flo_notice) {
+          	send := func(title, body string) {
+          		t, b := C.CString(title), C.CString(body)
+          		defer C.free(unsafe.Pointer(t))
+          		defer C.free(unsafe.Pointer(b))
+          		C.flo_tell(notice, t, b)
+          	}
+          	floNotice.Store(&send)
           }
 
           //export FloFree
