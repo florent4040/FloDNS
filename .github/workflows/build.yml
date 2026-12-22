@@ -1,13 +1,11 @@
 name: build
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   ipa:
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -17,7 +15,7 @@ jobs:
         run: |
           xcodebuild -project FloDNS.xcodeproj -scheme FloDNS -configuration Release \
             -destination 'generic/platform=iOS' -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO build
+            IPHONEOS_DEPLOYMENT_TARGET=26.0 CODE_SIGNING_ALLOWED=NO build
       - name: Créer l'IPA
         run: |
           mkdir Payload
