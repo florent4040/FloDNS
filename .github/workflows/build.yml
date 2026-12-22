@@ -5,18 +5,414 @@ permissions:
   contents: read
 jobs:
   ipa:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - run: brew install xcodegen
-      - run: xcodegen generate
-      - name: Compiler sans signature
+      - name: Projet
+        run: |
+          mkdir -p App/Assets.xcassets/AppIcon.appiconset Tunnel
+          cat > project.yml <<'FIN'
+          name: FloDNS
+          options:
+            deploymentTarget:
+              iOS: "26.0"
+          settings:
+            base:
+              SWIFT_VERSION: "5.0"
+              MARKETING_VERSION: "0.1.0"
+              CURRENT_PROJECT_VERSION: "1"
+              TARGETED_DEVICE_FAMILY: "1"
+          targets:
+            FloDNS:
+              type: application
+              platform: iOS
+              sources: [App]
+              dependencies:
+                - target: Tunnel
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: app.flodns
+              info:
+                path: App/Info.plist
+                properties:
+                  CFBundleDisplayName: FloDNS
+                  CFBundleShortVersionString: $(MARKETING_VERSION)
+                  CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+                  UILaunchScreen: {}
+                  UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+            Tunnel:
+              type: app-extension
+              platform: iOS
+              sources: [Tunnel]
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: app.flodns.tunnel
+              info:
+                path: Tunnel/Info.plist
+                properties:
+                  CFBundleDisplayName: FloDNS
+                  CFBundleShortVersionString: $(MARKETING_VERSION)
+                  CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+                  NSExtension:
+                    NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+                    NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
+          schemes:
+            FloDNS:
+              build:
+                targets:
+                  FloDNS: all
+          FIN
+      - name: Application
+        run: |
+          cat > App/FloDNSApp.swift <<'FIN'
+          import SwiftUI
+
+          @main
+          struct FloDNSApp: App {
+              @State private var tunnel = TunnelController()
+
+              var body: some Scene {
+                  WindowGroup {
+                      ContentView(tunnel: tunnel)
+                          .task { await tunnel.observe() }
+                  }
+              }
+          }
+          FIN
+          cat > App/ContentView.swift <<'FIN'
+          import NetworkExtension
+          import SwiftUI
+
+          struct ContentView: View {
+              let tunnel: TunnelController
+
+              private var isActive: Bool {
+                  [.connected, .connecting, .reasserting].contains(tunnel.status)
+              }
+
+              var body: some View {
+                  NavigationStack {
+                      List {
+                          Section("Tunnel") {
+                              LabeledContent("État", value: tunnel.status.label)
+                              LabeledContent("Mémoire libre de l'extension", value: memory)
+                              Button(isActive ? "Arrêter" : "Démarrer") {
+                                  if isActive {
+                                      tunnel.stop()
+                                  } else {
+                                      Task { await tunnel.start() }
+                                  }
+                              }
+                          }
+                          if let error = tunnel.error {
+                              Section("Dernière erreur") {
+                                  Text(error).foregroundStyle(.red).textSelection(.enabled)
+                              }
+                          }
+                          Section("Signature") {
+                              LabeledContent("Appli", value: Bundle.main.bundleIdentifier ?? "absente")
+                              LabeledContent("Extension", value: tunnel.tunnelBundleID ?? "absente")
+                              if let profile = SigningProfile.embedded {
+                                  LabeledContent("Identifiant du profil", value: profile.applicationID)
+                                  LabeledContent("packet-tunnel-provider", value: profile.allowsPacketTunnel ? "accordé" : "absent")
+                              } else {
+                                  LabeledContent("Profil", value: "illisible")
+                              }
+                          }
+                      }
+                      .navigationTitle("FloDNS")
+                  }
+              }
+
+              private var memory: String {
+                  tunnel.availableMemory.map { "\($0 / 1_048_576) Mo" } ?? "—"
+              }
+          }
+
+          private extension NEVPNStatus {
+              var label: String {
+                  switch self {
+                  case .invalid: "Non configuré"
+                  case .disconnected: "Déconnecté"
+                  case .connecting: "Connexion…"
+                  case .connected: "Connecté"
+                  case .reasserting: "Reconnexion…"
+                  case .disconnecting: "Déconnexion…"
+                  @unknown default: "Inconnu"
+                  }
+              }
+          }
+          FIN
+          cat > App/TunnelController.swift <<'FIN'
+          import Foundation
+          import NetworkExtension
+          import Observation
+
+          @MainActor @Observable
+          final class TunnelController {
+              private(set) var status = NEVPNStatus.invalid
+              private(set) var error: String?
+              private(set) var availableMemory: Int?
+
+              // Lu dans le bundle : reste juste si Feather change l'identifiant à la signature.
+              let tunnelBundleID = Bundle.main.builtInPlugInsURL
+                  .flatMap { Bundle(url: $0.appendingPathComponent("Tunnel.appex")) }?
+                  .bundleIdentifier
+
+              private var manager: NETunnelProviderManager?
+
+              func observe() async {
+                  do {
+                      manager = try await NETunnelProviderManager.loadAllFromPreferences().first
+                  } catch {
+                      self.error = Self.describe(error)
+                  }
+                  await refresh()
+                  for await _ in NotificationCenter.default.notifications(named: .NEVPNStatusDidChange) {
+                      await refresh()
+                  }
+              }
+
+              func start() async {
+                  error = nil
+                  do {
+                      let manager = self.manager ?? NETunnelProviderManager()
+                      let proto = NETunnelProviderProtocol()
+                      proto.providerBundleIdentifier = tunnelBundleID
+                      proto.serverAddress = "FloDNS"
+                      manager.protocolConfiguration = proto
+                      manager.localizedDescription = "FloDNS"
+                      manager.isEnabled = true
+                      try await manager.saveToPreferences()
+                      try await manager.loadFromPreferences()
+                      self.manager = manager
+                      try manager.connection.startVPNTunnel()
+                  } catch {
+                      self.error = Self.describe(error)
+                  }
+              }
+
+              func stop() {
+                  manager?.connection.stopVPNTunnel()
+              }
+
+              private func refresh() async {
+                  guard let connection = manager?.connection else { return }
+                  status = connection.status
+                  switch status {
+                  case .connected:
+                      error = nil
+                      availableMemory = await requestAvailableMemory()
+                  case .disconnected:
+                      availableMemory = nil
+                      connection.fetchLastDisconnectError { @Sendable error in
+                          guard let error else { return }
+                          let text = Self.describe(error)
+                          Task { @MainActor in self.error = text }
+                      }
+                  default:
+                      break
+                  }
+              }
+
+              private func requestAvailableMemory() async -> Int? {
+                  guard let session = manager?.connection as? NETunnelProviderSession else { return nil }
+                  let reply: Data? = await withCheckedContinuation { continuation in
+                      do {
+                          try session.sendProviderMessage(Data()) { @Sendable data in
+                              continuation.resume(returning: data)
+                          }
+                      } catch {
+                          continuation.resume(returning: nil)
+                      }
+                  }
+                  return reply.flatMap { Int(String(decoding: $0, as: UTF8.self)) }
+              }
+
+              nonisolated private static func describe(_ error: Error) -> String {
+                  let error = error as NSError
+                  return "\(error.domain) \(error.code) : \(error.localizedDescription)"
+              }
+          }
+          FIN
+          cat > App/SigningProfile.swift <<'FIN'
+          import Foundation
+
+          struct SigningProfile {
+              let applicationID: String
+              let networkExtensions: [String]
+
+              var allowsPacketTunnel: Bool { networkExtensions.contains("packet-tunnel-provider") }
+
+              static let embedded = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision")
+                  .flatMap { try? Data(contentsOf: $0) }
+                  .flatMap(SigningProfile.init)
+
+              init?(_ data: Data) {
+                  guard
+                      let start = data.range(of: Data("<?xml".utf8)),
+                      let end = data.range(of: Data("</plist>".utf8), in: start.lowerBound..<data.endIndex),
+                      let object = try? PropertyListSerialization.propertyList(
+                          from: data.subdata(in: start.lowerBound..<end.upperBound), options: [], format: nil),
+                      let entitlements = (object as? [String: Any])?["Entitlements"] as? [String: Any]
+                  else { return nil }
+                  applicationID = entitlements["application-identifier"] as? String ?? "absent"
+                  networkExtensions = entitlements["com.apple.developer.networking.networkextension"] as? [String] ?? []
+              }
+          }
+          FIN
+      - name: Extension tunnel
+        run: |
+          cat > Tunnel/PacketTunnelProvider.swift <<'FIN'
+          import NetworkExtension
+          import os
+
+          final class PacketTunnelProvider: NEPacketTunnelProvider {
+              override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
+                  // Seule 198.18.0.2 (futur serveur DNS local) est routée : le reste du trafic ne passe pas par le tunnel.
+                  let ipv4 = NEIPv4Settings(addresses: ["198.18.0.1"], subnetMasks: ["255.255.255.255"])
+                  ipv4.includedRoutes = [NEIPv4Route(destinationAddress: "198.18.0.2", subnetMask: "255.255.255.255")]
+
+                  let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
+                  settings.ipv4Settings = ipv4
+                  setTunnelNetworkSettings(settings, completionHandler: completionHandler)
+              }
+
+              override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
+                  completionHandler()
+              }
+
+              override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
+                  completionHandler?(Data(String(os_proc_available_memory()).utf8))
+              }
+          }
+          FIN
+      - name: Icône
+        run: |
+          cat > App/Assets.xcassets/Contents.json <<'FIN'
+          { "info": { "author": "xcode", "version": 1 } }
+          FIN
+          cat > App/Assets.xcassets/AppIcon.appiconset/Contents.json <<'FIN'
+          {
+            "images": [
+              { "filename": "icon.png", "idiom": "universal", "platform": "ios", "size": "1024x1024" }
+            ],
+            "info": { "author": "xcode", "version": 1 }
+          }
+          FIN
+          base64 --decode > App/Assets.xcassets/AppIcon.appiconset/icon.png <<'FIN'
+          iVBORw0KGgoAAAANSUhEUgAABAAAAAQACAIAAADwf7zUAAAtZElEQVR42u3df2yd9WHv8Y8dH/8KiR3jhCZx0pssCGnbJVyCRFCpqpsWlCZha8RlaH8A7ao0mjp1rL1jiGbcqoIubW9XVqm3ilDXBjRttGPojiSN
+          oKVit1uoFDNCdytxMWEljgMk5IcTHDsnse8faTtaEsiPY/v4eV6v/yqtxXyPlzzvc57PeRqmd3UHAAAoh0ZHAAAAAgAAABAAAACAAAAAAAQAAAAgAAAAAAEAAAAIAAAAQAAAAAACAAAAEAAAAIAAAAAAAQAAAAgA
+          AABAAAAAAAIAAAAQAAAAgAAAAAAEAAAAIAAAAAABAAAACAAAAEAAAACAAAAAAAQAAAAgAAAAAAEAAAAIAAAAQAAAAAACAAAAEAAAAIAAAAAABAAAACAAAABAAAAAAAIAAAAQAAAAgAAAAAAEAAAAIAAAAAABAAAA
+          CAAAAEAAAAAAAgAAABAAAAAgAAAAAAEAAAAIAAAAQAAAAAACAAAAEAAAAIAAAAAABAAAACAAAAAAAQAAAAgAAABAAAAAgAAAAAAEAAAAIAAAAAABAAAACAAAAEAAAAAAAgAAABAAAACAAAAAAAQAAAAgAAAAQAAA
+          AAACAAAAEAAAAIAAAAAABAAAACAAAAAAAQAAAAgAAABAAAAAAAIAAAAQAAAAIAAAAAABAAAACAAAAEAAAAAAAgAAABAAAACAAAAAAAQAAAAgAAAAAAEAAAAIAAAAEAAAAIAAAAAABAAAACAAAAAAAQAAAAgAAABA
+          AAAAAAIAAAAQAAAAgAAAAAAEAAAACAAAAEAAAAAAAgAAABAAAACAAAAAAAQAAAAgAAAAAAEAAAAIAAAAQAAAAAACAAAAEAAAACAAAAAAAQAAAAgAAABAAAAAAAIAAAAQAAAAgAAAAAAEAAAAIAAAAAABAAAACAAA
+          ABAAAACAAAAAAAQAAAAgAAAAAAEAAAAIAAAAQAAAAAACAAAAEAAAAIAAAAAABAAAAAgAAABAAAAAAAIAAAAQAAAAgAAAAAAEAAAAIAAAAAABAAAACAAAAEAAAAAAAgAAAAQAAAAgAAAAAAEAAAAIAAAAQAAAAAAC
+          AAAAEAAAAIAAAAAABAAAACAAAAAAAQAAAAgAAAAQAAAAgAAAAAAEAAAAIAAAAAABAAAACAAAAEAAAAAAAgAAABAAAACAAAAAAAQAAAAIAAAAQAAAAAACAAAAEAAAAIAAAAAABAAAACAAAAAAAQAAAAgAAABAAAAA
+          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
+          AAAAIAAAAAABAAAACAAAAEAAAAAAAgAAABAAAAAgAAAAAAEAAAAIAAAAQAAAAAACAAAAEAAAAIAAAAAABAAAACAAAAAAAQAAAAgAAAAQAAAAgAAAAAAEAAAAIAAAAAABAAAACAAAAEAAAAAAAgAAABAAAACAAAAA
+          AAQAAAAIAAAAQAAAAAACAAAAEAAAAIAAAAAABAAAACAAAAAAAQAAAAgAAABAAAAAAAIAAAAQAAAAIAAAAAABAAAACAAAAEAAAAAAAgAAABAAAACAAAAAAAQAAAAgAAAAAAEAAAAIAAAAEAAAAIAAAAAABAAAACAA
+          AAAAAQAAAAgAAABAAAAAAAIAAAAQAAAAgAAAAAAEAAAACAAAAEAAAAAAAgAAABAAAACAAAAAAAQAAAAgAAAAAAEAAAAIAAAAQAAAAAACAAAABAAAACAAAAAAAQAAAAgAAABAAAAAAAIAAAAQAAAAgAAAAAAEAAAA
+          IAAAAAABAAAAAgAAABAAAACAAAAAAAQAAAAgAAAAAAEAAAAIAAAAQAAAAAACAAAAEAAAAIAAAAAABAAAAAgAAABAAAAAAAIAAAAQAAAAgAAAAAAEAAAAIAAAAAABAAAACAAAAEAAAAAAAgAAAAQAAAAgAAAAAAEA
+          AAAIAAAAQAAAAAACAAAAEAAAAIAAAAAABAAAACAAAAAAAQAAAAIAAAAQAAAAgAAAAAAEAAAAIAAAAAABAAAACAAAAEAAAAAAAgAAABAAAACAAAAAAAEAAAAIAAAAQAAAAAACAAAAEAAAAIAAAAAABAAAACAAAAAA
+          AQAAAAgAAABAAAAAAAIAAAAEAAAAIAAAAAABAAAACAAAAEAAAAAAAgAAABAAAACAAAAAAAQAAAAgAAAAAAEAAAACAAAAEAAAAIAAAAAABAAAACAAAAAAAQAAAAgAAABAAAAAAAIAAAAQAAAAgAAAAAABAAAACAAA
+          AEAAAAAAAgAAABAAAACAAAAAAAQAAAAgAAAAAAEAAAAIAAAAQAAAAIAAAAAABAAAACAAAAAAAQAAAAgAAABAAAAAAAIAAAAQAAAAgAAAAAAEAAAAIAAAAEAAAAAAAgAAABAAAACAAAAAAAQAAAAgAAAAAAEAAAAI
+          AAAAQAAAAAACAAAAEAAAAIAAAAAAAQAAAAgAAABAAAAAAAIAAAAQAAAAgAAAAAAEAAAAIAAAAAABAAAACAAAAEAAAACAAAAAAAQAAAAgAAAAAAEAAAAIAAAAQAAAAAACAAAAEAAAAIAAAAAABAAAACAAAABAAAAA
+          AAIAAAAQAAAAgAAAAAAEAAAAIAAAAAABAAAACAAAAEAAAAAAAgAAABAAAAAgAAAAAAEAAAAIAAAAQAAAAAACAAAAEAAAAIAAAAAABAAAACAAAAAAAQAAAAgAAAAQAI4AAAAEAAAAIAAAAAABAAAACAAAAEAAAAAA
+          AgAAABAAAACAAAAAAM7f/wfJE+keDEedxAAAAABJRU5ErkJggg==
+          FIN
+      - name: Projet Xcode
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo yonaskolb/XcodeGen --pattern xcodegen.zip
+          unzip -q xcodegen.zip
+          ./xcodegen/bin/xcodegen generate
+      - name: Compilation sans signature
         run: |
           xcodebuild -project FloDNS.xcodeproj -scheme FloDNS -configuration Release \
             -destination 'generic/platform=iOS' -derivedDataPath build \
-            IPHONEOS_DEPLOYMENT_TARGET=26.0 CODE_SIGNING_ALLOWED=NO build
-      - name: Créer l'IPA
+            CODE_SIGNING_ALLOWED=NO build
+      - name: IPA
         run: |
           mkdir Payload
           cp -R build/Build/Products/Release-iphoneos/FloDNS.app Payload/
