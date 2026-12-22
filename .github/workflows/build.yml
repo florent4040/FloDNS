@@ -21,7 +21,7 @@ jobs:
           settings:
             base:
               SWIFT_VERSION: "5.0"
-              MARKETING_VERSION: "0.3.0"
+              MARKETING_VERSION: "0.3.2"
               CURRENT_PROJECT_VERSION: "1"
               TARGETED_DEVICE_FAMILY: "1"
               SWIFT_OBJC_BRIDGING_HEADER: Engine/Bridge.h
@@ -460,6 +460,16 @@ jobs:
                               Described(title: "Règle active", symbol: "arrow.triangle.branch")
                               Spacer()
                               Text(rule).foregroundStyle(.secondary)
+                          }
+                          Divider().padding(.vertical, 12)
+                      }
+                      if let last = store.state?.last {
+                          HStack {
+                              Described(title: last.title, detail: last.detail, symbol: "exclamationmark", color: .relay)
+                              Spacer()
+                              Text(Date(timeIntervalSince1970: TimeInterval(last.t)), format: .dateTime.day().month(.abbreviated).hour().minute())
+                                  .font(.footnote)
+                                  .foregroundStyle(.secondary)
                           }
                           Divider().padding(.vertical, 12)
                       }
@@ -943,7 +953,7 @@ jobs:
               var body: some View {
                   Section {
                       Picker("Protocole", selection: $server.proto) {
-                          ForEach(Proto.allCases) { Text($0.rawValue).tag($0) }
+                          ForEach(server.protos) { Text($0.rawValue).tag($0) }
                       }
                   } footer: {
                       Text(server.proto.help)
@@ -1662,7 +1672,7 @@ jobs:
               private func symbol(_ kind: String) -> String {
                   switch kind {
                   case "Panne", "Erreur", "error": "exclamationmark"
-                  case "Relais": "arrow.triangle.swap"
+                  case "Relais", "Protocole": "arrow.triangle.swap"
                   case "Rétabli": "checkmark"
                   case "Réseau": "antenna.radiowaves.left.and.right"
                   case "blocked": "hand.raised.fill"
@@ -1929,9 +1939,26 @@ jobs:
                   nolog = engine.nolog
               }
 
+              /// Protocoles annoncés par l'exploitant, du préféré au moins bon. Vérifié sur leurs sites en décembre 2026.
+              private static let offered: [String: [Proto]] = [
+                  "digitale": [.doh3, .doq, .doh, .dot],
+                  "quad9": [.doh3, .doq, .doh, .dot],
+                  "switch": [.doh, .dot],
+                  "applied": [.dot],
+                  "nwps": [.dnscrypt],
+                  "cznic": [.doh, .dot],
+                  "restena": [.doh, .dot],
+              ]
+
+              /// Protocoles à proposer : ceux du serveur s'il est connu, sinon tous.
+              var protos: [Proto] {
+                  let known = Self.offered[id] ?? Proto.allCases
+                  return known.contains(proto) ? known : [proto] + known
+              }
+
               static let preselection: [Server] = [
                   Server(
-                      id: "digitale", name: "Digitale Gesellschaft", place: "Suisse", note: "sans filtre", proto: .doh,
+                      id: "digitale", name: "Digitale Gesellschaft", place: "Suisse", note: "sans filtre", proto: .doh3,
                       url: "https://dns.digitale-gesellschaft.ch/dns-query",
                       ips: ["185.95.218.42", "185.95.218.43", "2a05:fc84::42", "2a05:fc84::43"]),
                   Server(
@@ -1945,7 +1972,7 @@ jobs:
                       id: "nwps", name: "NWPS.fi", place: "Finlande", note: "sans filtre", proto: .dnscrypt,
                       stamp: "sdns://AQcAAAAAAAAAEzk1LjIxNi4xMzguMTQxOjg0NDMguorzbtc_JWEU0KBhGLZWuvInIeGd-R5CcEHYS-SIz7cXMi5kbnNjcnlwdC1jZXJ0Lm53cHMuZmk"),
                   Server(
-                      id: "quad9", name: "Quad9", place: "Suisse", note: "anti-malware", proto: .doh,
+                      id: "quad9", name: "Quad9", place: "Suisse", note: "anti-malware", proto: .doh3,
                       url: "https://dns.quad9.net/dns-query", ips: ["9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9"],
                       enabled: false),
               ]
@@ -2049,6 +2076,8 @@ jobs:
 
               var mode = Mode.relay
               var servers = Server.preselection
+              /// Absent des réglages enregistrés avant la 0.3.2.
+              var revision = 1
               var rules: [Rule] = []
               var applyByDefault = true
 
@@ -2159,7 +2188,15 @@ jobs:
                   else { return nil }
                   merged.merge(saved) { _, new in new }
                   guard let json = try? JSONSerialization.data(withJSONObject: merged) else { return nil }
-                  return try? JSONDecoder().decode(AppSettings.self, from: json)
+                  guard var settings = try? JSONDecoder().decode(AppSettings.self, from: json) else { return nil }
+                  if saved["revision"] == nil {
+                      // Ces deux serveurs étaient présélectionnés en DoH alors qu'ils proposent DoH3.
+                      for index in settings.servers.indices
+                      where ["digitale", "quad9"].contains(settings.servers[index].id) && settings.servers[index].proto == .doh {
+                          settings.servers[index].proto = .doh3
+                      }
+                  }
+                  return settings
               }
 
               static func load() -> AppSettings {
@@ -2237,6 +2274,8 @@ jobs:
                   var id: String
                   var state: String
                   var ms: Int
+                  /// Protocole réellement utilisé : DoH quand DoH3 ne passe pas sur le réseau.
+                  var proto: String?
               }
 
               struct Sample: Decodable {
@@ -2252,6 +2291,7 @@ jobs:
               var blocked: Int
               var rule: String
               var allDown: Bool
+              var last: EngineLog.Event?
               var filterEntries: Int
               var engine: String
               var memory: Int
@@ -2426,10 +2466,11 @@ jobs:
                   guard isConnected else { return settings.activeServers.first?.shortLabel ?? "" }
                   if let linkError { return "État du moteur illisible : \(linkError)" }
                   guard let server = servingServer else { return "Lecture de l'état…" }
+                  let label = "\(server.name), \(state?.current?.proto ?? server.proto.rawValue)"
                   if isRelayed, let first = settings.activeServers.first {
-                      return "\(server.shortLabel). \(first.name) ne répond plus"
+                      return "\(label). \(first.name) ne répond plus"
                   }
-                  return server.shortLabel
+                  return label
               }
 
               // MARK: Démarrage
@@ -2714,6 +2755,8 @@ jobs:
                   defer { if secured { url.stopAccessingSecurityScopedResource() } }
                   guard let data = try? Data(contentsOf: url), let imported = AppSettings.decode(data) else {
                       error = "Ce fichier n'est pas une configuration FloDNS."
+          FIN
+          cat >> App/Store.swift <<'FIN'
                       return
                   }
                   settings = imported
@@ -2721,8 +2764,6 @@ jobs:
 
               nonisolated static func describe(_ error: Error) -> String {
                   let error = error as NSError
-          FIN
-          cat >> App/Store.swift <<'FIN'
                   return error.domain == "FloDNS" ? error.localizedDescription : "\(error.localizedDescription) (\(error.domain) \(error.code))"
               }
 
@@ -3227,7 +3268,11 @@ jobs:
           			return nil, fmt.Errorf("URL invalide : %s", s.URL)
           		}
           		proto = stamps.StampProtoTypeDoH
-          		st.own = &floDoH{server: &st.floServer, h3: s.Proto == "DoH3"}
+          		doh := &floDoH{server: &st.floServer, h3: s.Proto == "DoH3"}
+          		if doh.h3 {
+          			doh.tcp = &floDoH{server: &st.floServer}
+          		}
+          		st.own = doh
           	case "DNSCrypt", "ODoH":
           		stamp, err := stamps.NewServerStampFromString(strings.TrimSpace(s.Stamp))
           		if err != nil {
@@ -3314,6 +3359,15 @@ jobs:
           		if err != nil {
           			e.event("Erreur", s.Name+" est ignoré", err.Error())
           			continue
+          		}
+          		if doh, ok := st.own.(*floDoH); ok {
+          			doh.onSwitch = func(err error) {
+          				if err == nil {
+          					e.event("Protocole", st.Name+" repasse en DoH3", "DoH3 répond de nouveau")
+          					return
+          				}
+          				e.event("Protocole", st.Name+" continue en DoH", "DoH3 ne passe pas sur ce réseau : "+floReason(err))
+          			}
           		}
           		e.servers = append(e.servers, st)
           	}
@@ -3402,9 +3456,7 @@ jobs:
           		}
           		st := e.servers[i]
           		start := time.Now()
-          		suspicion := time.AfterFunc(e.timeout/2, func() { e.check(i, start) })
-          		response, err := st.exchange(proxy, ps, query, e.timeout)
-          		suspicion.Stop()
+          		response, err := e.ask(i, st, ps, query, start)
           		if err == nil {
           			delete(ps.sessionData, "flo_quiet")
           			ps.returnCode = PluginsReturnCodePass
@@ -3440,6 +3492,47 @@ jobs:
           	return nil, lastErr
           }
 
+          // ask interroge un serveur. Sans réponse à mi-délai, le serveur est contrôlé sur une connexion neuve ; s'il est vivant,
+          // l'ancienne connexion était morte et la question repart aussitôt.
+          func (e *floEngine) ask(i int, st *floState, ps *PluginsState, query []byte, start time.Time) ([]byte, error) {
+          	if st.own == nil {
+          		suspicion := time.AfterFunc(e.timeout/2, func() { e.check(i, start) })
+          		defer suspicion.Stop()
+          		return st.exchange(e.proxy, ps, query, e.timeout)
+          	}
+          	type result struct {
+          		response []byte
+          		err      error
+          	}
+          	results := make(chan result, 2)
+          	send := func() {
+          		response, err := st.exchange(e.proxy, ps, query, e.timeout)
+          		results <- result{response, err}
+          	}
+          	go send()
+          	suspicion := time.NewTimer(e.timeout / 2)
+          	defer suspicion.Stop()
+          	select {
+          	case r := <-results:
+          		return r.response, r.err
+          	case <-suspicion.C:
+          	}
+          	if !e.check(i, start) {
+          		select {
+          		case r := <-results:
+          			return r.response, r.err
+          		default:
+          			return nil, os.ErrDeadlineExceeded
+          		}
+          	}
+          	go send()
+          	r := <-results
+          	if r.err != nil {
+          		r = <-results
+          	}
+          	return r.response, r.err
+          }
+
           // active rend le serveur en service, ou false s'il faut patienter (hors ligne, ou plus rien ne répond).
           func (e *floEngine) active() (int, bool) {
           	e.mu.Lock()
@@ -3465,7 +3558,7 @@ jobs:
           		return e.alive
           	}
           	e.rebuild(time.Second)
-          	wait := max(time.Second, e.timeout/2)
+          	wait := max(time.Second, e.timeout*2/3) // ouvrir une connexion demande trois allers-retours, lents en 4G faible
           	var err error
           	for range max(1, e.cfg.Tries) - 1 {
           		if _, err = floProbe(e.proxy, e.servers[i], wait); err == nil {
@@ -3482,7 +3575,7 @@ jobs:
           		err = errs[i]
           		if err != nil && slices.Contains(errs, nil) {
           			// Le réseau marche : dernière chance avant de basculer.
-          			_, err = floProbe(e.proxy, e.servers[i], time.Second)
+          			_, err = floProbe(e.proxy, e.servers[i], max(time.Second, e.timeout/2))
           			errs[i] = err
           		}
           	}
@@ -3543,7 +3636,11 @@ jobs:
           		}
           		return
           	}
-          	e.eventLocked("Panne", e.servers[i].Name+" ne répond plus", floReason(errs[i]))
+          	detail := floReason(errs[i])
+          	if e.servers[i].Proto == "DoH3" {
+          		detail += ", en DoH3 et en DoH"
+          	}
+          	e.eventLocked("Panne", e.servers[i].Name+" ne répond plus", detail)
           	e.current, e.announce = next, true
           }
 
@@ -3553,6 +3650,10 @@ jobs:
           	}
           	var netErr net.Error
           	if errors.As(err, &netErr) && netErr.Timeout() || errors.Is(err, os.ErrDeadlineExceeded) {
+          FIN
+      - name: Moteur, partie 2
+        run: |
+          cat >> Engine/flo_engine.go <<'FIN'
           		return "Délai dépassé"
           	}
           	message := err.Error()
@@ -3612,10 +3713,13 @@ jobs:
           		for _, i := range targets {
           			_, err := e.probe(e.servers[i])
           			e.probed(i, err)
-          FIN
-      - name: Moteur, partie 2
-        run: |
-          cat >> Engine/flo_engine.go <<'FIN'
+          		}
+          		if !idle {
+          			for _, st := range e.servers {
+          				if doh, ok := st.own.(*floDoH); ok {
+          					doh.retryH3(floRootQuery().Data, e.timeout)
+          				}
+          			}
           		}
           	}
           }
@@ -3646,14 +3750,17 @@ jobs:
           	}
           }
 
-          func floProbe(proxy *Proxy, st *floState, timeout time.Duration) (time.Duration, error) {
+          // floRootQuery est la question des contrôles : les serveurs racine, sans rien révéler.
+          func floRootQuery() *dns.Msg {
           	msg := dns.NewMsg(".", dns.TypeNS)
-          	msg.ID = uint16(time.Now().UnixNano())
           	msg.RecursionDesired = true
           	msg.UDPSize = uint16(MaxDNSPacketSize)
-          	if err := msg.Pack(); err != nil {
-          		return 0, err
-          	}
+          	_ = msg.Pack()
+          	return msg
+          }
+
+          func floProbe(proxy *Proxy, st *floState, timeout time.Duration) (time.Duration, error) {
+          	msg := floRootQuery()
           	ps := NewPluginsState(proxy, "local_doh", nil, proxy.xTransport.mainProto, time.Now())
           	ps.questionMsg = msg
           	ps.sessionData["flo_quiet"] = true
@@ -3663,7 +3770,13 @@ jobs:
           		}
           	}
           	start := time.Now()
-          	response, err := st.exchange(proxy, &ps, msg.Data, timeout)
+          	var response []byte
+          	var err error
+          	if doh, ok := st.own.(*floDoH); ok {
+          		response, err = doh.race(msg.Data, timeout, 0) // contrôle : HTTP/3 et HTTP/2 ensemble
+          	} else {
+          		response, err = st.exchange(proxy, &ps, msg.Data, timeout)
+          	}
           	if err != nil {
           		return 0, err
           	}
@@ -3709,6 +3822,11 @@ jobs:
           	reopen := e.cfg.Reopen && e.online && previous != "" && (changed || moved)
           	e.mu.Unlock()
           	if reopen {
+          		for _, st := range e.servers {
+          			if doh, ok := st.own.(*floDoH); ok {
+          				doh.useH3()
+          			}
+          		}
           		e.rebuild(time.Second)
           	}
           }
@@ -3778,6 +3896,7 @@ jobs:
           	ID    string `json:"id"`
           	State string `json:"state"` // current, ready, down
           	Ms    int64  `json:"ms"`
+          	Proto string `json:"proto"` // protocole réellement utilisé
           }
 
           func (e *floEngine) state() map[string]any {
@@ -3791,7 +3910,18 @@ jobs:
           		} else if i == e.current {
           			s = "current"
           		}
-          		servers[i] = floServerState{ID: st.ID, State: s, Ms: int64(st.rtt)}
+          		proto := st.Proto
+          		if doh, ok := st.own.(*floDoH); ok && doh.h3 && doh.overTCP() {
+          			proto = "DoH"
+          		}
+          		servers[i] = floServerState{ID: st.ID, State: s, Ms: int64(st.rtt), Proto: proto}
+          	}
+          	var last *floEvent // dernière panne, pour l'écran État
+          	for i := len(e.events) - 1; i >= 0 && last == nil; i-- {
+          		if e.events[i].Kind == "Panne" {
+          			event := e.events[i]
+          			last = &event
+          		}
           	}
           	entries := 0
           	if lists := e.lists.Load(); lists != nil {
@@ -3804,7 +3934,7 @@ jobs:
           	return map[string]any{
           		"memory": memory.Sys - memory.HeapReleased, "servers": servers, "samples": append([]floSample{}, e.samples...),
           		"total": e.total, "cached": e.cached, "blocked": e.blocked, "started": e.started.Unix(),
-          		"iface": e.iface, "ssid": e.ssid, "rule": e.rule, "allDown": e.allDown,
+          		"iface": e.iface, "ssid": e.ssid, "rule": e.rule, "allDown": e.allDown, "last": last,
           		"filterEntries": entries, "engine": AppVersion,
           	}
           }
@@ -3902,6 +4032,9 @@ jobs:
           	if err != nil {
           		return 0, err
           	}
+          	if doh, ok := st.own.(*floDoH); ok {
+          		doh.tcp = nil // le test ne juge que le protocole choisi
+          	}
           	// La première requête ouvre la connexion, la seconde mesure la latence réelle.
           	if _, err := floProbe(proxy, st, proxy.timeout); err != nil {
           		return 0, err
@@ -3928,6 +4061,8 @@ jobs:
           	return e.proxy.processIncomingQuery("local_doh", e.proxy.xTransport.mainProto, query, &addr, nil, time.Now(), false)
           }
           FIN
+      - name: Moteur, partie 3
+        run: |
           cat > Engine/flo_upstream.go <<'FIN'
           package main
 
@@ -4225,7 +4360,16 @@ jobs:
           	h3        bool
           	mu        sync.Mutex
           	transport http.RoundTripper
+          	tcp       *floDoH       // même serveur en HTTP/2, quand HTTP/3 ne passe pas
+          	onTCP     bool          // HTTP/3 ne passe pas : HTTP/2 en attendant
+          	triedAt   time.Time     // dernier essai de HTTP/3
+          	typical   time.Duration // durée habituelle d'une réponse HTTP/3
+          	verifying bool
+          	onSwitch  func(err error) // HTTP/3 abandonné (err) ou retrouvé (nil)
           }
+
+          // Tant que HTTP/3 ne passe pas, il est réessayé à cet intervalle, seulement si le DNS sert.
+          var floH3Retry = time.Minute
 
           func (d *floDoH) get() http.RoundTripper {
           	d.mu.Lock()
@@ -4276,7 +4420,152 @@ jobs:
           	return d.transport
           }
 
+          // useH3 remet HTTP/3 en premier : il passe de nouveau, ou le réseau a changé.
+          func (d *floDoH) useH3() {
+          	d.mu.Lock()
+          	d.onTCP = false
+          	d.mu.Unlock()
+          }
+
+          func (d *floDoH) overTCP() bool {
+          	d.mu.Lock()
+          	defer d.mu.Unlock()
+          	return d.onTCP
+          }
+
+          // patience : au-delà de ce délai sans réponse HTTP/3, la question part aussi en HTTP/2.
+          func (d *floDoH) patience(timeout time.Duration) time.Duration {
+          	d.mu.Lock()
+          	defer d.mu.Unlock()
+          	return min(max(700*time.Millisecond, 3*d.typical), timeout*2/5)
+          }
+
+          func (d *floDoH) postH3(query []byte, timeout time.Duration) ([]byte, error) {
+          	start := time.Now()
+          	response, err := d.post(query, timeout)
+          	if err == nil {
+          		d.mu.Lock()
+          		if d.typical == 0 {
+          			d.typical = time.Since(start)
+          		}
+          		d.typical = (4*d.typical + time.Since(start)) / 5
+          		d.mu.Unlock()
+          	}
+          	return response, err
+          }
+
+          // exchange interroge en HTTP/3 ou HTTP/2. Si HTTP/3 tarde, la même question part aussi en HTTP/2 vers le même
+          // serveur : un réseau qui bloque ou ralentit l'UDP ne doit pas passer pour une panne du serveur.
+          func (d *floDoH) exchange(query []byte, timeout time.Duration) ([]byte, error) {
+          	return d.race(query, timeout, d.patience(timeout))
+          }
+
+          func (d *floDoH) race(query []byte, timeout, patience time.Duration) ([]byte, error) {
+          	if d.tcp == nil {
+          		return d.post(query, timeout)
+          	}
+          	if d.overTCP() {
+          		return d.tcp.post(query, timeout)
+          	}
+          	type result struct {
+          		response []byte
+          		err      error
+          	}
+          	h3, tcp := make(chan result, 1), make(chan result, 1)
+          	go func() {
+          		response, err := d.postH3(query, timeout)
+          		h3 <- result{response, err}
+          	}()
+          	select {
+          	case r := <-h3:
+          		if r.err == nil {
+          			return r.response, nil
+          		}
+          		h3 <- r
+          	case <-time.After(patience):
+          	}
+          	go func() {
+          		response, err := d.tcp.post(query, timeout)
+          		tcp <- result{response, err}
+          	}()
+          	select {
+          	case r := <-h3:
+          		if r.err == nil {
+          			return r.response, nil
+          		}
+          		second := <-tcp
+          		if second.err == nil {
+          			go d.verifyH3(query, timeout)
+          		}
+          		return second.response, second.err
+          	case r := <-tcp:
+          		if r.err != nil {
+          			late := <-h3
+          			return late.response, late.err
+          		}
+          		go func() {
+          			select {
+          			case late := <-h3:
+          				if late.err == nil {
+          					return // HTTP/3 était seulement un peu plus lent
+          				}
+          			case <-time.After(d.patience(timeout)):
+          			}
+          			d.verifyH3(query, timeout)
+          		}()
+          		return r.response, nil
+          	}
+          }
+
+          // verifyH3 : HTTP/3 est resté muet alors que HTTP/2 répond. Il n'est mis de côté que s'il est aussi muet sur une
+          // connexion neuve.
+          func (d *floDoH) verifyH3(query []byte, timeout time.Duration) {
+          	d.mu.Lock()
+          	if d.verifying || d.onTCP {
+          		d.mu.Unlock()
+          		return
+          	}
+          	d.verifying = true
+          	d.mu.Unlock()
+          	d.drop()
+          	_, err := d.postH3(query, timeout)
+          	d.mu.Lock()
+          	d.verifying, d.onTCP, d.triedAt = false, err != nil, time.Now()
+          	d.mu.Unlock()
+          	if err != nil && d.onSwitch != nil {
+          		d.onSwitch(err)
+          	}
+          }
+
+          // retryH3 réessaie HTTP/3, le protocole choisi, et le reprend dès qu'il répond.
+          func (d *floDoH) retryH3(query []byte, timeout time.Duration) {
+          	d.mu.Lock()
+          	due := d.onTCP && time.Since(d.triedAt) >= floH3Retry
+          	if due {
+          		d.triedAt = time.Now()
+          	}
+          	d.mu.Unlock()
+          	if !due {
+          		return
+          	}
+          	d.drop()
+          	if _, err := d.postH3(query, timeout); err != nil {
+          		return
+          	}
+          	d.useH3()
+          	if d.onSwitch != nil {
+          		d.onSwitch(nil)
+          	}
+          }
+
           func (d *floDoH) reset() {
+          	if d.tcp != nil {
+          		d.tcp.reset()
+          	}
+          	d.drop()
+          }
+
+          func (d *floDoH) drop() {
           	d.mu.Lock()
           	transport := d.transport
           	d.transport = nil
@@ -4290,7 +4579,7 @@ jobs:
           	}
           }
 
-          func (d *floDoH) exchange(query []byte, timeout time.Duration) ([]byte, error) {
+          func (d *floDoH) post(query []byte, timeout time.Duration) ([]byte, error) {
           	ctx, cancel := context.WithTimeout(context.Background(), timeout)
           	defer cancel()
           	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.server.URL, bytes.NewReader(query))
@@ -4313,7 +4602,7 @@ jobs:
           	return io.ReadAll(io.LimitReader(resp.Body, int64(MaxDNSPacketSize)+1))
           }
           FIN
-      - name: Moteur, partie 3
+      - name: Moteur, partie 4
         run: |
           cat > Engine/flo_filter.go <<'FIN'
           package main
@@ -4940,7 +5229,7 @@ jobs:
           	return s, nil
           }
           FIN
-      - name: Moteur, partie 4
+      - name: Moteur, partie 5
         run: |
           cat > Engine/flo_packet.go <<'FIN'
           package main
