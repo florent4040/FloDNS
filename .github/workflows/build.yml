@@ -21,7 +21,7 @@ jobs:
           settings:
             base:
               SWIFT_VERSION: "5.0"
-              MARKETING_VERSION: "0.2.0"
+              MARKETING_VERSION: "0.3.0"
               CURRENT_PROJECT_VERSION: "1"
               TARGETED_DEVICE_FAMILY: "1"
               SWIFT_OBJC_BRIDGING_HEADER: Engine/Bridge.h
@@ -110,6 +110,7 @@ jobs:
                       Tab("Filtres", systemImage: "line.3.horizontal.decrease.circle") { FiltersView() }
                       Tab("Journal", systemImage: "list.bullet") { JournalView() }
                   }
+                  .tabBarMinimizeBehavior(.onScrollDown)
                   .onChange(of: store.settings) { store.settingsChanged() }
                   .task(id: phase) {
                       if phase == .active { await store.poll() }
@@ -121,9 +122,62 @@ jobs:
           import SwiftUI
 
           extension Color {
-              static let flo = Color(red: 0.25, green: 0.84, blue: 0.78)
-              static let relay = Color(red: 1, green: 0.66, blue: 0.16)
-              static let card = Color(red: 0.11, green: 0.11, blue: 0.12)
+              static let flo = Color(red: 0.31, green: 0.89, blue: 0.82)
+              static let relay = Color(red: 1, green: 0.71, blue: 0.33)
+              static let night = Color(red: 0.02, green: 0.03, blue: 0.07)
+          }
+
+          /// Couleur générale de l'appli : protégé, attention (relais, panne, action à faire), arrêté.
+          enum Tone {
+              case safe, warning, off
+
+              var color: Color {
+                  switch self {
+                  case .safe: .flo
+                  case .warning: .relay
+                  case .off: Color(white: 0.62)
+                  }
+              }
+
+              fileprivate var glow: Color {
+                  switch self {
+                  case .safe: Color(red: 0.03, green: 0.45, blue: 0.42)
+                  case .warning: Color(red: 0.52, green: 0.28, blue: 0.05)
+                  case .off: Color(red: 0.13, green: 0.17, blue: 0.25)
+                  }
+              }
+          }
+
+          struct Backdrop: View {
+              var tone = Tone.safe
+              var animated = false
+              @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+              var body: some View {
+                  TimelineView(.animation(minimumInterval: 1 / 15, paused: !animated || reduceMotion)) { context in
+                      mesh(animated && !reduceMotion ? context.date.timeIntervalSinceReferenceDate : 0)
+                  }
+                  .animation(.easeInOut(duration: 0.8), value: tone)
+                  .ignoresSafeArea()
+              }
+
+              private func mesh(_ time: Double) -> some View {
+                  let x = Float(0.10 * sin(time * 0.35))
+                  let y = Float(0.08 * cos(time * 0.28))
+                  let points: [SIMD2<Float>] = [
+                      SIMD2(0, 0), SIMD2(0.5 + x, 0), SIMD2(1, 0),
+                      SIMD2(0, 0.38 + y), SIMD2(0.5 - x, 0.42 + y), SIMD2(1, 0.34 - y),
+                      SIMD2(0, 1), SIMD2(0.5 + x, 1), SIMD2(1, 1),
+                  ]
+                  let indigo = Color(red: 0.19, green: 0.16, blue: 0.50)
+                  let blue = Color(red: 0.03, green: 0.16, blue: 0.30)
+                  let colors: [Color] = [
+                      tone.glow, Color(red: 0.03, green: 0.13, blue: 0.20), indigo,
+                      Color(red: 0.02, green: 0.10, blue: 0.15), Color.night, Color(red: 0.13, green: 0.12, blue: 0.38),
+                      blue, Color(red: 0.02, green: 0.06, blue: 0.13), Color.night,
+                  ]
+                  return MeshGradient(width: 3, height: 3, points: points, colors: colors, background: Color.night)
+              }
           }
 
           struct Card<Content: View>: View {
@@ -133,7 +187,56 @@ jobs:
                   VStack(alignment: .leading, spacing: 0) { content }
                       .frame(maxWidth: .infinity, alignment: .leading)
                       .padding(16)
-                      .background(Color.card, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+                      .glassEffect(.regular, in: .rect(cornerRadius: 28))
+              }
+          }
+
+          /// Liste translucide posée sur le fond coloré.
+          struct GlassList<Content: View>: View {
+              @ViewBuilder var content: Content
+
+              var body: some View {
+                  List {
+                      Group { content }
+                          .listRowBackground(Color.white.opacity(0.09))
+                  }
+                  .scrollContentBackground(.hidden)
+                  .background { Backdrop() }
+              }
+          }
+
+          struct Badge: View {
+              let symbol: String
+              var color = Color.flo
+
+              var body: some View {
+                  Image(systemName: symbol)
+                      .font(.system(size: 15, weight: .semibold))
+                      .foregroundStyle(color)
+                      .frame(width: 34, height: 34)
+                      .background(color.opacity(0.18), in: Circle())
+                      .accessibilityHidden(true)
+              }
+          }
+
+          struct FlagBadge: View {
+              let server: Server
+              var size: CGFloat = 40
+              var ring = Color.white.opacity(0.16)
+
+              var body: some View {
+                  ZStack {
+                      Circle().fill(Color.night)
+                      Circle().fill(ring.opacity(0.22))
+                      if let flag = server.flag {
+                          Text(flag).font(.system(size: size * 0.5))
+                      } else {
+                          Image(systemName: "server.rack").font(.system(size: size * 0.36, weight: .semibold)).foregroundStyle(.white)
+                      }
+                  }
+                  .overlay { Circle().strokeBorder(ring, lineWidth: 2) }
+                  .frame(width: size, height: size)
+                  .accessibilityHidden(true)
               }
           }
 
@@ -154,12 +257,17 @@ jobs:
           struct Described: View {
               let title: String
               var detail = ""
+              var symbol: String?
+              var color = Color.flo
 
               var body: some View {
-                  VStack(alignment: .leading, spacing: 1) {
-                      Text(title)
-                      if !detail.isEmpty {
-                          Text(detail).font(.footnote).foregroundStyle(.secondary)
+                  HStack(spacing: 12) {
+                      if let symbol { Badge(symbol: symbol, color: color) }
+                      VStack(alignment: .leading, spacing: 1) {
+                          Text(title).foregroundStyle(.white)
+                          if !detail.isEmpty {
+                              Text(detail).font(.footnote).foregroundStyle(.secondary)
+                          }
                       }
                   }
               }
@@ -207,7 +315,7 @@ jobs:
               @Binding var items: [String]
 
               var body: some View {
-                  Form {
+                  GlassList {
                       Section {
                           TextRows(items: $items, prompt: prompt, lowercase: lowercase)
                       } footer: {
@@ -229,7 +337,7 @@ jobs:
               @State private var value = ""
 
               var body: some View {
-                  Form {
+                  GlassList {
                       Section {
                           ForEach(items) { item in
                               LabeledContent(item.name, value: item.value)
@@ -256,6 +364,8 @@ jobs:
               }
           }
           FIN
+      - name: Appli, partie 2
+        run: |
           cat > App/StatusView.swift <<'FIN'
           import Charts
           import SwiftUI
@@ -266,58 +376,44 @@ jobs:
               var body: some View {
                   NavigationStack {
                       ScrollView {
-                          VStack(alignment: .leading, spacing: 14) {
-                              header
+                          VStack(spacing: 12) {
+                              PowerButton().padding(.top, 8)
+                              VStack(spacing: 3) {
+                                  Text(store.statusText)
+                                      .font(.title.bold())
+                                      .contentTransition(.opacity)
+                                  Text(store.statusDetail)
+                                      .foregroundStyle(.secondary)
+                              }
+                              .multilineTextAlignment(.center)
+                              .padding(.horizontal, 12)
                               if let error = store.error { problem(error) }
                               if store.isOn, store.settings.mode == .native, !store.nativeActivated { nativeHelp }
-                              ServerCard()
-                              if store.settings.mode == .relay { backups }
+                              if store.settings.mode == .relay {
+                                  ServerChain().padding(.vertical, 6)
+                                  LatencyCard()
+                                  tiles
+                              }
                               links
                           }
                           .padding(.horizontal, 16)
                           .padding(.bottom, 24)
+                          .animation(.smooth, value: store.statusText)
                       }
-                      .toolbar(.hidden, for: .navigationBar)
-                  }
-              }
-
-              private var header: some View {
-                  VStack(alignment: .leading, spacing: 2) {
-                      HStack(spacing: 14) {
-                          Text("FloDNS").font(.largeTitle.bold())
-                          Spacer()
-                          NavigationLink {
-                              SettingsView()
-                          } label: {
-                              Image(systemName: "slider.horizontal.3")
-                                  .font(.body.weight(.semibold))
-                                  .foregroundStyle(.white)
-                                  .frame(width: 44, height: 44)
-                                  .background(Color(white: 0.17), in: Circle())
+                      .background { Backdrop(tone: store.tone, animated: true) }
+                      .navigationTitle("FloDNS")
+                      .navigationBarTitleDisplayMode(.inline)
+                      .toolbar {
+                          ToolbarItem(placement: .topBarTrailing) {
+                              NavigationLink {
+                                  SettingsView()
+                              } label: {
+                                  Image(systemName: "slider.horizontal.3")
+                              }
+                              .accessibilityLabel("Réglages")
                           }
-                          .accessibilityLabel("Réglages")
-                          Toggle("Protection", isOn: protection)
-                              .labelsHidden()
-                              .disabled(store.isBusy)
                       }
-                      HStack(spacing: 8) {
-                          Circle().fill(statusColor).frame(width: 9, height: 9)
-                          Text(store.statusText).foregroundStyle(.secondary)
-                      }
-                      .font(.subheadline)
                   }
-                  .padding(.top, 12)
-                  .padding(.horizontal, 4)
-              }
-
-              private var protection: Binding<Bool> {
-                  Binding(get: { store.isOn }, set: { on in Task { await store.toggle(on) } })
-              }
-
-              private var statusColor: Color {
-                  if !store.isOn { return .gray }
-                  if store.settings.mode == .native { return store.nativeActivated ? .flo : .relay }
-                  return store.isConnected && store.state?.allDown != true ? .flo : .relay
               }
 
               private func problem(_ text: String) -> some View {
@@ -345,112 +441,11 @@ jobs:
                   }
               }
 
-              private var backups: some View {
-                  let current = store.state?.current?.id ?? store.settings.activeServers.first?.id
-                  let others = store.settings.activeServers.filter { $0.id != current }
-                  return VStack(alignment: .leading, spacing: 8) {
-                      if !others.isEmpty {
-                          Text("Prêts à prendre le relais")
-                              .font(.subheadline.weight(.semibold))
-                              .foregroundStyle(.secondary)
-                              .padding(.leading, 16)
-                          Card {
-                              ForEach(others) { server in
-                                  if server.id != others.first?.id { Divider().padding(.vertical, 12) }
-                                  BackupRow(server: server)
-                              }
-                          }
-                      }
-                  }
-              }
-
-              private var links: some View {
-                  Card {
-                      if store.isConnected {
-                          LabeledContent("Règle active", value: activeRule)
-                          Divider().padding(.vertical, 12)
-                      }
-                      NavigationLink {
-                          SettingsView()
-                      } label: {
-                          HStack {
-                              Text("Mode").foregroundStyle(.white)
-                              Spacer()
-                              Text(store.settings.mode == .relay ? "Relais automatique" : "DNS natif iOS")
-                                  .foregroundStyle(.secondary)
-                              Image(systemName: "chevron.right").font(.footnote.bold()).foregroundStyle(.tertiary)
-                          }
-                      }
-                  }
-              }
-
-              private var activeRule: String {
-                  let rule = store.state?.rule ?? ""
-                  return rule.isEmpty ? "Aucune" : rule
-              }
-          }
-
-          private struct BackupRow: View {
-              @Environment(Store.self) private var store
-              let server: Server
-
-              private var live: EngineState.ServerState? {
-                  store.state?.servers.first { $0.id == server.id }
-              }
-
-              var body: some View {
-                  HStack(spacing: 12) {
-                      Circle().fill(live?.state == "down" ? Color.relay : Color.flo).frame(width: 9, height: 9)
-                      Text(server.name)
-                      Spacer()
-                      if live?.state == "down" {
-                          Text("Ne répond plus").foregroundStyle(Color.relay)
-                      } else if let ms = live?.ms, ms > 0 {
-                          Text("\(ms) ms").foregroundStyle(.secondary)
-                      } else if case .ok(let ms)? = store.latency[server.id] {
-                          Text("\(ms) ms").foregroundStyle(.secondary)
-                      } else {
-                          Text(server.place).foregroundStyle(.secondary)
-                      }
-                  }
-                  .monospacedDigit()
-              }
-          }
-
-          private struct ServerCard: View {
-              @Environment(Store.self) private var store
-
-              private var server: Server? {
-                  if store.settings.mode == .native { return store.settings.nativeServer }
-                  let id = store.state?.current?.id
-                  return store.settings.servers.first { $0.id == id } ?? store.settings.activeServers.first
-              }
-
-              var body: some View {
-                  Card {
-                      HStack(alignment: .top) {
-                          VStack(alignment: .leading, spacing: 2) {
-                              Text(server?.name ?? "Aucun serveur actif").font(.title3.weight(.semibold))
-                              Text(server?.subtitle ?? "Activer un serveur dans l'onglet Serveurs")
-                                  .font(.subheadline)
-                                  .foregroundStyle(.secondary)
-                          }
-                          Spacer()
-                          if let ms = store.state?.current?.ms, ms > 0 {
-                              Text("\(ms) ms").font(.title.weight(.semibold)).monospacedDigit()
-                          }
-                      }
-                      if store.settings.mode == .relay {
-                          LatencyChart(samples: store.state?.samples ?? [], servers: store.settings.servers, primary: store.settings.activeServers.first?.id)
-                              .frame(height: 150)
-                              .padding(.top, 14)
-                          Divider().padding(.vertical, 12)
-                          HStack {
-                              stat(store.state.map { $0.total.formatted() }, "requêtes")
-                              stat(store.state.map { share($0.cached, of: $0.total) }, "en mémoire")
-                              stat(store.state.map { $0.blocked.formatted() }, "bloquées")
-                          }
-                      }
+              private var tiles: some View {
+                  HStack(spacing: 10) {
+                      Tile(symbol: "waveform.path.ecg", value: store.state.map { $0.total.formatted() }, label: "requêtes")
+                      Tile(symbol: "bolt.fill", value: store.state.map { share($0.cached, of: $0.total) }, label: "en mémoire")
+                      Tile(symbol: "hand.raised.fill", value: store.state.map { $0.blocked.formatted() }, label: "bloquées")
                   }
               }
 
@@ -458,12 +453,208 @@ jobs:
                   total == 0 ? "0 %" : "\(part * 100 / total) %"
               }
 
-              private func stat(_ value: String?, _ label: String) -> some View {
-                  VStack(alignment: .leading, spacing: 1) {
-                      Text(value ?? "–").font(.title3.weight(.semibold)).monospacedDigit()
+              private var links: some View {
+                  Card {
+                      if store.isConnected, let rule = store.state?.rule, !rule.isEmpty {
+                          HStack {
+                              Described(title: "Règle active", symbol: "arrow.triangle.branch")
+                              Spacer()
+                              Text(rule).foregroundStyle(.secondary)
+                          }
+                          Divider().padding(.vertical, 12)
+                      }
+                      NavigationLink {
+                          SettingsView()
+                      } label: {
+                          HStack {
+                              Described(
+                                  title: "Mode",
+                                  detail: store.settings.mode == .relay ? "Relais automatique" : "DNS natif iOS",
+                                  symbol: "shield.lefthalf.filled")
+                              Spacer()
+                              Image(systemName: "chevron.right").font(.footnote.bold()).foregroundStyle(Color.secondary)
+                          }
+                          .contentShape(Rectangle())
+                      }
+                      .buttonStyle(.plain)
+                  }
+              }
+          }
+
+          /// Grand bouton de marche et d'arrêt, avec la latence du serveur en service.
+          private struct PowerButton: View {
+              @Environment(Store.self) private var store
+              @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+              private var latency: Int? {
+                  guard store.isConnected, store.state?.allDown != true, let ms = store.state?.current?.ms, ms > 0 else { return nil }
+                  return ms
+              }
+
+              private var busy: Bool { store.isBusy || store.isConnecting }
+
+              private var progress: Double {
+                  if busy { return 0.28 }
+                  return store.tone == .off ? 0 : 1
+              }
+
+              var body: some View {
+                  Button {
+                      Task { await store.toggle(!store.isOn) }
+                  } label: {
+                      ZStack {
+                          Circle().stroke(Color.white.opacity(0.10), lineWidth: 9)
+                          TimelineView(.animation(paused: !busy || reduceMotion)) { context in
+                              Circle()
+                                  .trim(from: 0, to: progress)
+                                  .stroke(store.tone.color.gradient, style: StrokeStyle(lineWidth: 9, lineCap: .round))
+                                  .rotationEffect(.degrees(busy ? angle(context.date) : -90))
+                          }
+                          .shadow(color: store.tone.color.opacity(0.55), radius: 14)
+                          center
+                      }
+                      .padding(8)
+                      .frame(width: 224, height: 224)
+                      .contentShape(Circle())
+                  }
+                  .buttonStyle(.plain)
+                  .glassEffect(.regular.tint(store.tone.color.opacity(0.16)).interactive(), in: .circle)
+                  .animation(.smooth(duration: 0.6), value: progress)
+                  .disabled(store.isBusy)
+                  .sensoryFeedback(.impact, trigger: store.isOn)
+                  .accessibilityLabel(store.isOn ? "Arrêter la protection" : "Activer la protection")
+                  .accessibilityValue(store.statusText)
+              }
+
+              private var center: some View {
+                  VStack(spacing: 0) {
+                      Image(systemName: "power")
+                          .font(.system(size: latency == nil ? 54 : 24, weight: .semibold))
+                          .foregroundStyle(store.tone.color)
+                      if let latency {
+                          Text("\(latency)")
+                              .font(.system(size: 64, weight: .bold))
+                              .monospacedDigit()
+                              .contentTransition(.numericText())
+                              .foregroundStyle(.white)
+                          Text("ms").font(.headline).foregroundStyle(.secondary)
+                      }
+                  }
+                  .animation(.snappy, value: latency)
+              }
+
+              private func angle(_ date: Date) -> Double {
+                  (date.timeIntervalSinceReferenceDate * 300).truncatingRemainder(dividingBy: 360)
+              }
+          }
+
+          /// Les serveurs dans l'ordre : un seul est en service, les autres attendent.
+          private struct ServerChain: View {
+              @Environment(Store.self) private var store
+
+              private var servers: [Server] { store.settings.activeServers }
+
+              var body: some View {
+                  ViewThatFits(in: .horizontal) {
+                      row
+                      ScrollView(.horizontal) { row }
+                          .scrollIndicators(.hidden)
+                          .scrollClipDisabled()
+                  }
+              }
+
+              private var row: some View {
+                  HStack(alignment: .top, spacing: 0) {
+                      ForEach(Array(servers.enumerated()), id: \.element.id) { index, server in
+                          link(server, first: index == 0, last: index == servers.count - 1)
+                      }
+                  }
+              }
+
+              private func link(_ server: Server, first: Bool, last: Bool) -> some View {
+                  let live = store.state?.servers.first { $0.id == server.id }?.state
+                  let serving = store.isConnected && live == "current" && store.state?.allDown != true
+                  let failed = store.isConnected && live == "down"
+                  let color: Color = serving ? store.tone.color : (failed ? Color.relay : Color.white.opacity(0.18))
+                  let label = serving ? "En service" : (failed ? "En panne" : "En attente")
+                  let line = Color.white.opacity(0.18)
+                  return VStack(spacing: 6) {
+                      ZStack {
+                          HStack(spacing: 0) {
+                              Rectangle().fill(first ? Color.clear : line)
+                              Rectangle().fill(last ? Color.clear : line)
+                          }
+                          .frame(height: 2)
+                          FlagBadge(server: server, size: serving ? 54 : 44, ring: color)
+                              .shadow(color: serving ? color.opacity(0.6) : Color.clear, radius: 10)
+                      }
+                      .frame(height: 56)
+                      Text(server.name)
+                          .font(.footnote.weight(.semibold))
+                          .lineLimit(2)
+                          .multilineTextAlignment(.center)
+                          .padding(.horizontal, 4)
+                      Text(label)
+                          .font(.caption)
+                          .foregroundStyle(serving || failed ? color : Color.secondary)
+                  }
+                  .frame(width: 88)
+                  .animation(.bouncy, value: serving)
+                  .accessibilityElement(children: .combine)
+              }
+          }
+
+          private struct Tile: View {
+              let symbol: String
+              let value: String?
+              let label: String
+
+              var body: some View {
+                  VStack(alignment: .leading, spacing: 2) {
+                      Image(systemName: symbol)
+                          .font(.subheadline.weight(.semibold))
+                          .foregroundStyle(Color.flo)
+                          .frame(height: 20)
+                      Text(value ?? "–")
+                          .font(.title2.bold())
+                          .monospacedDigit()
+                          .contentTransition(.numericText())
+                          .lineLimit(1)
+                          .minimumScaleFactor(0.6)
+                          .padding(.top, 4)
                       Text(label).font(.footnote).foregroundStyle(.secondary)
                   }
                   .frame(maxWidth: .infinity, alignment: .leading)
+                  .padding(14)
+                  .glassEffect(.regular, in: .rect(cornerRadius: 24))
+                  .animation(.snappy, value: value)
+                  .accessibilityElement(children: .combine)
+              }
+          }
+
+          private struct LatencyCard: View {
+              @Environment(Store.self) private var store
+
+              var body: some View {
+                  Card {
+                      HStack {
+                          Text("Latence").font(.headline)
+                          Spacer()
+                          Text("30 dernières minutes").font(.subheadline).foregroundStyle(.secondary)
+                      }
+                      LatencyChart(
+                          samples: store.state?.samples ?? [], servers: store.settings.servers,
+                          primary: store.settings.activeServers.first?.id, notice: notice
+                      )
+                      .frame(height: 130)
+                      .padding(.top, 12)
+                  }
+              }
+
+              private var notice: String {
+                  if let reason = store.linkError { return "L'appli ne parvient pas à lire l'état du moteur : \(reason)" }
+                  if store.isConnected, store.state == nil { return "Lecture de l'état du moteur…" }
+                  return "La latence s'affichera ici dès les premières requêtes."
               }
           }
 
@@ -477,6 +668,7 @@ jobs:
               let samples: [EngineState.Sample]
               let servers: [Server]
               let primary: String?
+              let notice: String
 
               private var segments: [Segment] {
                   var result: [Segment] = []
@@ -491,12 +683,12 @@ jobs:
               }
 
               private var top: Int {
-                  max(60, (samples.map(\.ms).max() ?? 0) * 12 / 10)
+                  max(60, (samples.map(\.ms).max() ?? 0) * 13 / 10)
               }
 
               var body: some View {
                   if samples.isEmpty {
-                      Text("La latence s'affichera ici dès les premières requêtes.")
+                      Text(notice)
                           .font(.subheadline)
                           .foregroundStyle(.secondary)
                           .multilineTextAlignment(.center)
@@ -511,13 +703,14 @@ jobs:
                   let range = now.addingTimeInterval(-1800)...now
                   return Chart {
                       ForEach(segments) { segment in
+                          area(segment)
                           marks(segment)
                       }
                   }
                   .chartXScale(domain: range)
                   .chartYScale(domain: 0...top)
                   .chartYAxis {
-                      AxisMarks(position: .leading, values: .automatic(desiredCount: 3)) { _ in
+                      AxisMarks(position: .trailing, values: .automatic(desiredCount: 3)) { _ in
                           AxisGridLine()
                           AxisValueLabel()
                       }
@@ -530,37 +723,64 @@ jobs:
                   .accessibilityLabel("Latence des 30 dernières minutes")
               }
 
+              private func date(_ point: EngineState.Sample) -> Date {
+                  Date(timeIntervalSince1970: TimeInterval(point.t))
+              }
+
+              private func color(_ segment: Segment) -> Color {
+                  segment.server == primary ? .flo : .relay
+              }
+
+              private func fill(_ segment: Segment) -> LinearGradient {
+                  LinearGradient(
+                      colors: [color(segment).opacity(0.42), color(segment).opacity(0)], startPoint: .top, endPoint: .bottom)
+              }
+
+              @ChartContentBuilder
+              private func area(_ segment: Segment) -> some ChartContent {
+                  ForEach(segment.points, id: \.t) { point in
+                      AreaMark(
+                          x: .value("Heure", date(point)),
+                          y: .value("Latence", point.ms),
+                          series: .value("Période", segment.id),
+                          stacking: .unstacked
+                      )
+                      .foregroundStyle(fill(segment))
+                      .interpolationMethod(.monotone)
+                  }
+              }
+
               @ChartContentBuilder
               private func marks(_ segment: Segment) -> some ChartContent {
-                  let color = segment.server == primary ? Color.flo : Color.relay
                   ForEach(segment.points, id: \.t) { point in
                       LineMark(
-                          x: .value("Heure", Date(timeIntervalSince1970: TimeInterval(point.t))),
+                          x: .value("Heure", date(point)),
                           y: .value("Latence", point.ms),
                           series: .value("Période", segment.id)
                       )
-                      .foregroundStyle(color)
+                      .foregroundStyle(color(segment))
+                      .interpolationMethod(.monotone)
                       .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
                   }
                   if let first = segment.points.first {
                       PointMark(
-                          x: .value("Heure", Date(timeIntervalSince1970: TimeInterval(first.t))),
+                          x: .value("Heure", date(first)),
                           y: .value("Latence", first.ms)
                       )
-                      .foregroundStyle(color)
+                      .foregroundStyle(color(segment))
                       .symbolSize(segment.server == primary ? 20 : 50)
                       .annotation(position: .top, alignment: .leading) {
                           if segment.server != primary {
                               Text(servers.first { $0.id == segment.server }?.name ?? "Relais")
                                   .font(.caption2.weight(.semibold))
-                                  .foregroundStyle(color)
+                                  .foregroundStyle(color(segment))
                           }
                       }
                   }
               }
           }
           FIN
-      - name: Appli, partie 2
+      - name: Appli, partie 3
         run: |
           cat > App/ServersView.swift <<'FIN'
           import SwiftUI
@@ -575,7 +795,7 @@ jobs:
               var body: some View {
                   @Bindable var store = store
                   NavigationStack {
-                      List {
+                      GlassList {
                           Section {
                               ForEach($store.settings.servers) { $server in
                                   NavigationLink {
@@ -594,7 +814,8 @@ jobs:
                           if !suggestions.isEmpty {
                               Section("Même philosophie") {
                                   ForEach(suggestions) { server in
-                                      HStack {
+                                      HStack(spacing: 12) {
+                                          FlagBadge(server: server)
                                           Described(title: server.name, detail: server.subtitle)
                                           Spacer()
                                           Button("Ajouter") { store.add(server) }
@@ -608,24 +829,19 @@ jobs:
                               Button {
                                   adding = true
                               } label: {
-                                  Label {
-                                      Described(title: "Serveur personnalisé", detail: "DoH, DoH3, DoT, DoQ, DNSCrypt, ODoH")
-                                  } icon: {
-                                      Image(systemName: "plus")
-                                  }
+                                  Described(title: "Serveur personnalisé", detail: "DoH, DoH3, DoT, DoQ, DNSCrypt, ODoH", symbol: "plus")
                               }
                               NavigationLink {
                                   CatalogueView()
                               } label: {
-                                  Label("Catalogue dnscrypt", systemImage: "globe")
+                                  Described(title: "Catalogue dnscrypt", detail: "Serveurs publics DNSCrypt et DoH", symbol: "globe")
                               }
                               Button {
                                   importing = true
                               } label: {
-                                  Label("Importer un lien sdns://", systemImage: "link")
+                                  Described(title: "Importer un lien sdns://", symbol: "link")
                               }
                           }
-                          .foregroundStyle(.white)
                           Section {
                               Button("Tester tous les serveurs") { Task { await store.testAll() } }
                               Button("Rétablir la présélection") { restore() }
@@ -686,15 +902,24 @@ jobs:
 
               var body: some View {
                   HStack(spacing: 12) {
-                      Text("\(rank)")
-                          .font(.headline)
-                          .foregroundStyle(.secondary)
-                          .frame(minWidth: 18)
+                      FlagBadge(server: server, ring: serving ? store.tone.color : Color.white.opacity(0.16))
+                          .opacity(server.enabled ? 1 : 0.45)
+                          .overlay(alignment: .bottomTrailing) {
+                              Text("\(rank)")
+                                  .font(.caption2.bold())
+                                  .frame(width: 18, height: 18)
+                                  .background(Color(white: 0.25), in: Circle())
+                                  .offset(x: 4, y: 4)
+                          }
                       VStack(alignment: .leading, spacing: 1) {
                           Text(server.name).font(.headline)
                           Text(server.subtitle).font(.subheadline).foregroundStyle(.secondary)
                           if excluded {
                               Text("Écarté par les réglages de confidentialité").font(.subheadline).foregroundStyle(Color.relay)
+                          } else if serving {
+                              Label("En service", systemImage: "checkmark.circle.fill")
+                                  .font(.subheadline.weight(.medium))
+                                  .foregroundStyle(store.tone.color)
                           } else {
                               LatencyLabel(latency: store.latency[server.id]).font(.subheadline).monospacedDigit()
                           }
@@ -703,6 +928,8 @@ jobs:
                       Toggle(server.name, isOn: $server.enabled).labelsHidden()
                   }
               }
+
+              private var serving: Bool { store.isOn && store.servingServer?.id == server.id }
 
               private var excluded: Bool {
                   server.enabled && !store.settings.activeServers.contains { $0.id == server.id }
@@ -789,7 +1016,7 @@ jobs:
 
               var body: some View {
                   NavigationStack {
-                      Form {
+                      GlassList {
                           ServerFields(server: $server)
                           Section {
                               Button("Tester la connexion") { Task { await store.test(server) } }
@@ -833,11 +1060,14 @@ jobs:
               }
 
               var body: some View {
-                  Form {
+                  GlassList {
                       Section {
                           Toggle("Utiliser ce serveur", isOn: server.enabled)
                       }
                       ServerFields(server: server)
+                          .onChange(of: server.wrappedValue.proto) {
+                              if server.wrappedValue.isComplete { Task { await store.test(server.wrappedValue) } }
+                          }
                       Section {
                           Button("Tester ce serveur") { Task { await store.test(server.wrappedValue) } }
                           if let latency = store.latency[id] {
@@ -868,7 +1098,7 @@ jobs:
               }
 
               var body: some View {
-                  List {
+                  GlassList {
                       Section {
                           ForEach(entries) { entry in
                               if let server = entry.server {
@@ -921,7 +1151,7 @@ jobs:
               }
           }
           FIN
-      - name: Appli, partie 3
+      - name: Appli, partie 4
         run: |
           cat > App/RulesView.swift <<'FIN'
           import NetworkExtension
@@ -934,7 +1164,7 @@ jobs:
               var body: some View {
                   @Bindable var store = store
                   NavigationStack(path: $path) {
-                      List {
+                      GlassList {
                           Section {
                               ForEach(store.settings.rules) { rule in
                                   NavigationLink(value: rule.id) { RuleRow(rule: rule) }
@@ -972,7 +1202,7 @@ jobs:
 
               var body: some View {
                   HStack(spacing: 14) {
-                      Image(systemName: rule.interface.symbol).font(.title3).frame(width: 28)
+                      Badge(symbol: rule.interface.symbol, color: rule.action == .skip ? .relay : .flo)
                       VStack(alignment: .leading, spacing: 1) {
                           Text(rule.name).font(.headline)
                           Text(rule.summary).font(.subheadline).foregroundStyle(.secondary)
@@ -1001,7 +1231,7 @@ jobs:
               }
 
               var body: some View {
-                  Form {
+                  GlassList {
                       Section("Nom") {
                           TextField("Nom", text: rule.name)
                       }
@@ -1097,7 +1327,7 @@ jobs:
               var body: some View {
                   @Bindable var store = store
                   NavigationStack {
-                      List {
+                      GlassList {
                           if store.settings.mode == .native {
                               Section {
                                   Text("Les filtres fonctionnent avec le mode Relais automatique. En DNS natif iOS, ils sont ignorés.")
@@ -1117,20 +1347,20 @@ jobs:
                               Text(listStatus)
                           }
                           Section("Règles personnelles") {
-                              texts("Domaines bloqués", "exemple.com", "Le domaine et tous ses sous-domaines sont bloqués.", $store.settings.blocked)
-                              texts("Domaines autorisés", "exemple.com", "Ces domaines ne sont jamais bloqués, même s'ils sont dans une liste.", $store.settings.allowed)
-                              texts("Adresses IP bloquées", "203.0.113.0/24", "Une réponse qui contient l'une de ces adresses est bloquée.", $store.settings.blockedIPs)
+                              texts("Domaines bloqués", "hand.raised.fill", "exemple.com", "Le domaine et tous ses sous-domaines sont bloqués.", $store.settings.blocked)
+                              texts("Domaines autorisés", "checkmark", "exemple.com", "Ces domaines ne sont jamais bloqués, même s'ils sont dans une liste.", $store.settings.allowed)
+                              texts("Adresses IP bloquées", "number", "203.0.113.0/24", "Une réponse qui contient l'une de ces adresses est bloquée.", $store.settings.blockedIPs)
                               pairs(
-                                  "Redirections", "Associer un nom à une adresse", "nas.lan", "192.168.1.10",
+                                  "Redirections", "Associer un nom à une adresse", "arrow.turn.up.right", "nas.lan", "192.168.1.10",
                                   "FloDNS répond lui-même avec cette adresse.", $store.settings.cloaks)
                               pairs(
-                                  "Domaines transférés", "Envoyer « lan » au routeur, par exemple", "lan", "192.168.1.1",
+                                  "Domaines transférés", "Envoyer « lan » au routeur, par exemple", "wifi.router", "lan", "192.168.1.1",
                                   "Ces domaines sont demandés à ce serveur DNS, sans chiffrement.", $store.settings.forwards)
                               NavigationLink {
                                   SchedulesView()
                               } label: {
                                   LabeledContent { Text("\(store.settings.schedules.count)") } label: {
-                                      Described(title: "Horaires", detail: "Bloquer selon le jour et l'heure")
+                                      Described(title: "Horaires", detail: "Bloquer selon le jour et l'heure", symbol: "clock.fill")
                                   }
                               }
                           }
@@ -1157,21 +1387,21 @@ jobs:
                   return "Les listes sont téléchargées une fois la protection active, puis chaque jour."
               }
 
-              private func texts(_ title: String, _ prompt: String, _ help: String, _ items: Binding<[String]>) -> some View {
+              private func texts(_ title: String, _ symbol: String, _ prompt: String, _ help: String, _ items: Binding<[String]>) -> some View {
                   NavigationLink {
                       TextListView(title: title, prompt: prompt, help: help, items: items)
                   } label: {
-                      LabeledContent(title, value: "\(items.wrappedValue.count)")
+                      LabeledContent { Text("\(items.wrappedValue.count)") } label: { Described(title: title, symbol: symbol) }
                   }
               }
 
               private func pairs(
-                  _ title: String, _ detail: String, _ name: String, _ value: String, _ help: String, _ items: Binding<[Pair]>
+                  _ title: String, _ detail: String, _ symbol: String, _ name: String, _ value: String, _ help: String, _ items: Binding<[Pair]>
               ) -> some View {
                   NavigationLink {
                       PairListView(title: title, namePrompt: name, valuePrompt: value, help: help, items: items)
                   } label: {
-                      LabeledContent { Text("\(items.wrappedValue.count)") } label: { Described(title: title, detail: detail) }
+                      LabeledContent { Text("\(items.wrappedValue.count)") } label: { Described(title: title, detail: detail, symbol: symbol) }
                   }
               }
           }
@@ -1188,7 +1418,7 @@ jobs:
 
               var body: some View {
                   NavigationStack {
-                      Form {
+                      GlassList {
                           Section {
                               TextField("Nom", text: $name)
                               TextField("https://", text: $url)
@@ -1223,7 +1453,7 @@ jobs:
 
               var body: some View {
                   @Bindable var store = store
-                  List {
+                  GlassList {
                       ForEach($store.settings.schedules) { $schedule in
                           NavigationLink {
                               ScheduleDetail(schedule: $schedule)
@@ -1247,7 +1477,7 @@ jobs:
               private static let names = ["Dimanche", "Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi", "Samedi"]
 
               var body: some View {
-                  Form {
+                  GlassList {
                       Section("Nom") { TextField("Nom", text: $schedule.name) }
                       Section("Plage de blocage") {
                           DatePicker("De", selection: time($schedule.from), displayedComponents: .hourAndMinute)
@@ -1285,7 +1515,7 @@ jobs:
               }
           }
           FIN
-      - name: Appli, partie 4
+      - name: Appli, partie 5
         run: |
           cat > App/JournalView.swift <<'FIN'
           import SwiftUI
@@ -1302,6 +1532,7 @@ jobs:
                   let detail: String
                   let status: String
                   let color: Color
+                  let symbol: String
                   let date: Date
               }
 
@@ -1324,6 +1555,8 @@ jobs:
                           }
                       }
                       .listStyle(.plain)
+                      .scrollContentBackground(.hidden)
+                      .background { Backdrop() }
                       .overlay { if rows.isEmpty { empty } }
                       .searchable(text: $search, prompt: "Rechercher")
                       .navigationTitle("Journal")
@@ -1336,11 +1569,11 @@ jobs:
                           }
                       }
                       .confirmationDialog("Effacer tout le journal ?", isPresented: $clearing, titleVisibility: .visible) {
-                          Button("Tout effacer", role: .destructive) { store.clearLog() }
+                          Button("Tout effacer", role: .destructive) { Task { await store.clearLog() } }
                       }
                       .task {
                           while !Task.isCancelled {
-                              store.refreshLog()
+                              await store.refreshLog()
                               try? await Task.sleep(for: .seconds(2))
                           }
                       }
@@ -1348,21 +1581,23 @@ jobs:
               }
 
               private func line(_ row: Row) -> some View {
-                  HStack(alignment: .firstTextBaseline) {
+                  HStack(spacing: 12) {
+                      Badge(symbol: row.symbol, color: row.color)
                       VStack(alignment: .leading, spacing: 1) {
                           Text(row.title)
                           if !row.detail.isEmpty {
                               Text(row.detail).font(.footnote).foregroundStyle(.secondary)
                           }
                       }
-                      Spacer(minLength: 12)
+                      Spacer(minLength: 8)
                       VStack(alignment: .trailing, spacing: 1) {
-                          Text(row.status).font(.subheadline).foregroundStyle(row.color)
+                          Text(row.status).font(.subheadline.weight(.medium)).foregroundStyle(row.color)
                           Text(time(row.date)).font(.footnote).foregroundStyle(.secondary)
                       }
                       .monospacedDigit()
                   }
                   .textSelection(.enabled)
+                  .listRowBackground(Color.clear)
               }
 
               private var empty: some View {
@@ -1375,6 +1610,7 @@ jobs:
 
               private var emptyReason: String {
                   if store.settings.mode == .native { return "Le journal fonctionne avec le mode Relais automatique." }
+                  if let reason = store.linkError { return "Le moteur ne répond pas à l'appli : \(reason)" }
                   if !store.isConnected { return "Le journal se lit quand la protection est active." }
                   if content == .queries && !store.settings.logQueries {
                       return "L'enregistrement des requêtes est désactivé. Il s'active dans Réglages, Journal."
@@ -1394,7 +1630,7 @@ jobs:
                   store.log.events.enumerated().reversed().map { index, event in
                       Row(
                           id: index, title: event.title, detail: event.detail, status: event.kind,
-                          color: color(event.kind), date: Date(timeIntervalSince1970: TimeInterval(event.t)))
+                          color: color(event.kind), symbol: symbol(event.kind), date: Date(timeIntervalSince1970: TimeInterval(event.t)))
                   }
               }
 
@@ -1402,7 +1638,7 @@ jobs:
                   store.log.queries.enumerated().reversed().map { index, query in
                       Row(
                           id: index, title: query.name, detail: "\(query.source), \(query.type)", status: label(query),
-                          color: color(query.status), date: Date(timeIntervalSince1970: TimeInterval(query.t)))
+                          color: color(query.status), symbol: symbol(query.status), date: Date(timeIntervalSince1970: TimeInterval(query.t)))
                   }
               }
 
@@ -1418,8 +1654,21 @@ jobs:
               private func color(_ kind: String) -> Color {
                   switch kind {
                   case "Panne", "Relais", "Erreur", "blocked", "error": .relay
-                  case "Rétabli": .flo
-                  default: .primary
+                  case "Réseau": Color(red: 0.55, green: 0.66, blue: 1)
+                  default: .flo
+                  }
+              }
+
+              private func symbol(_ kind: String) -> String {
+                  switch kind {
+                  case "Panne", "Erreur", "error": "exclamationmark"
+                  case "Relais": "arrow.triangle.swap"
+                  case "Rétabli": "checkmark"
+                  case "Réseau": "antenna.radiowaves.left.and.right"
+                  case "blocked": "hand.raised.fill"
+                  case "cache": "bolt.fill"
+                  case "Filtres": "line.3.horizontal.decrease"
+                  default: "arrow.up.right"
                   }
               }
 
@@ -1447,7 +1696,7 @@ jobs:
 
               var body: some View {
                   @Bindable var store = store
-                  Form {
+                  GlassList {
                       Section {
                           Picker("Mode", selection: $store.settings.mode) {
                               Described(title: "Relais automatique", detail: "Tunnel local, bascule entre serveurs, filtres et journal")
@@ -1496,52 +1745,51 @@ jobs:
                   }
                   .navigationTitle("Réglages")
                   .navigationBarTitleDisplayMode(.inline)
-                  .toolbar(.visible, for: .navigationBar)
                   .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { result in
                       if case .success(let url) = result { store.importSettings(from: url) }
                   }
-                  .onAppear {
-                      store.settings.save()
-                      store.refreshMemory()
-                  }
+                  .onAppear { store.settings.save() }
               }
 
               private var failover: some View {
                   @Bindable var store = store
                   return Section {
-                      Picker("Délai avant bascule", selection: $store.settings.timeout) {
+                      Picker(selection: $store.settings.timeout) {
                           ForEach([1, 2, 3, 5, 8], id: \.self) { Text("\($0) s").tag($0) }
+                      } label: {
+                          Described(title: "Délai avant bascule", symbol: "timer")
                       }
-                      Picker("Nombre d'essais", selection: $store.settings.tries) {
+                      Picker(selection: $store.settings.tries) {
                           ForEach([1, 2, 3, 5], id: \.self) { Text("\($0)").tag($0) }
+                      } label: {
+                          Described(title: "Nombre d'essais", symbol: "arrow.clockwise")
                       }
                       Toggle(isOn: $store.settings.returnToFirst) {
-                          Described(title: "Revenir au premier serveur", detail: "Dès qu'il répond de nouveau")
+                          Described(title: "Revenir au premier serveur", detail: "Dès qu'il répond de nouveau", symbol: "arrow.uturn.backward")
                       }
                       Toggle(isOn: $store.settings.reopen) {
-                          Described(title: "Rouvrir les connexions", detail: "À chaque changement de réseau")
+                          Described(title: "Rouvrir les connexions", detail: "À chaque changement de réseau", symbol: "point.3.connected.trianglepath.dotted")
                       }
                       Toggle(isOn: $store.settings.fallbackSystem) {
-                          Described(title: "DNS de l'opérateur en dernier recours", detail: "Si aucun serveur ne répond. Non chiffré")
+                          Described(title: "DNS de l'opérateur en dernier recours", detail: "Si aucun serveur ne répond. Non chiffré", symbol: "lock.open.fill", color: .relay)
                       }
                   } header: {
                       Text("Bascule")
+                  } footer: {
+                      Text("Un seul serveur est utilisé à la fois. Le suivant prend le relais uniquement si le premier est muet alors que lui répond.")
                   }
               }
 
               private var privacy: some View {
                   @Bindable var store = store
                   return Section {
-                      Toggle("Exiger DNSSEC", isOn: $store.settings.requireDNSSEC)
-                      Toggle("Serveurs sans journaux uniquement", isOn: $store.settings.requireNoLog)
+                      Toggle(isOn: $store.settings.requireDNSSEC) { Described(title: "Exiger DNSSEC", symbol: "checkmark.seal.fill") }
+                      Toggle(isOn: $store.settings.requireNoLog) { Described(title: "Serveurs sans journaux uniquement", symbol: "eye.slash.fill") }
                       Toggle(isOn: $store.settings.anonymize) {
-                          Described(title: "Relais anonymes", detail: "Cache l'adresse IP au serveur. DNSCrypt uniquement")
+                          Described(title: "Relais anonymes", detail: "Cache l'adresse IP au serveur. DNSCrypt uniquement", symbol: "theatermasks.fill")
                       }
                       Toggle(isOn: $store.settings.ephemeral) {
-                          Described(title: "Clés à usage unique", detail: "DNSCrypt uniquement")
-                      }
-                      Toggle(isOn: $store.settings.http3) {
-                          Described(title: "HTTP/3 si disponible", detail: "Pour les serveurs DoH")
+                          Described(title: "Clés à usage unique", detail: "DNSCrypt uniquement", symbol: "key.fill")
                       }
                   } header: {
                       Text("Confidentialité")
@@ -1552,8 +1800,8 @@ jobs:
                   Section("À propos") {
                       LabeledContent("Moteur", value: "dnscrypt-proxy " + (Bundle.main.infoDictionary?["FloEngineVersion"] as? String ?? ""))
                       LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")
-                      if let memory = store.memory, store.isConnected {
-                          LabeledContent("Mémoire libre du moteur", value: "\(memory / 1_048_576) Mo")
+                      if let memory = store.state?.memory {
+                          LabeledContent("Mémoire utilisée par le moteur", value: "\(memory / 1_048_576) Mo")
                       }
                       LabeledContent("Télémétrie", value: "Aucune")
                       NavigationLink("Licences") { LicencesView() }
@@ -1574,12 +1822,13 @@ jobs:
                   ScrollView {
                       Text(text).font(.footnote).textSelection(.enabled).padding()
                   }
+                  .background { Backdrop() }
                   .navigationTitle("Licences")
                   .navigationBarTitleDisplayMode(.inline)
               }
           }
           FIN
-      - name: Appli, partie 5
+      - name: Appli, partie 6
         run: |
           cat > App/Settings.swift <<'FIN'
           import Foundation
@@ -1627,6 +1876,12 @@ jobs:
 
               var subtitle: String {
                   [place, proto.rawValue, note].filter { !$0.isEmpty }.joined(separator: ", ")
+              }
+
+              var shortLabel: String { "\(name), \(proto.rawValue)" }
+
+              var flag: String? {
+                  ["Suisse": "🇨🇭", "Autriche": "🇦🇹", "Finlande": "🇫🇮", "Tchéquie": "🇨🇿", "Luxembourg": "🇱🇺"][place]
               }
 
               var isComplete: Bool {
@@ -1807,7 +2062,6 @@ jobs:
               var requireNoLog = true
               var anonymize = false
               var ephemeral = false
-              var http3 = false
               var cacheSize = 4096
 
               var lists = [
@@ -1854,7 +2108,6 @@ jobs:
                   c.fallbackSystem = fallbackSystem
                   c.anonymize = anonymize
                   c.ephemeral = ephemeral
-                  c.http3 = http3
                   c.cacheSize = cacheSize
                   c.lists = lists.filter(\.enabled).map { EngineConfig.List(name: $0.name, url: $0.url) }
                   c.blocked = blocked
@@ -1972,7 +2225,7 @@ jobs:
               }
           }
           FIN
-      - name: Appli, partie 6
+      - name: Appli, partie 7
         run: |
           cat > App/Store.swift <<'FIN'
           import Foundation
@@ -2001,6 +2254,7 @@ jobs:
               var allDown: Bool
               var filterEntries: Int
               var engine: String
+              var memory: Int
 
               var current: ServerState? { servers.first { $0.state == "current" } }
           }
@@ -2075,6 +2329,9 @@ jobs:
               var config: EngineConfig?
               var stamp: String?
               var path: String?
+              var port: Int?
+              var token: String?
+              var action: String?
           }
 
           private struct TestReply: Decodable {
@@ -2109,11 +2366,14 @@ jobs:
               private(set) var log = EngineLog()
               private(set) var latency: [String: Latency] = [:]
               private(set) var catalogue: [CatalogueEntry] = []
-              private(set) var memory: Int?
+              /// Raison pour laquelle l'état du moteur est illisible, après plusieurs essais.
+              private(set) var linkError: String?
 
               @ObservationIgnored private var manager: NETunnelProviderManager?
               @ObservationIgnored private var applied: AppSettings?
               @ObservationIgnored private var pending: Task<Void, Never>?
+              @ObservationIgnored private var link: (port: Int, token: String)?
+              @ObservationIgnored private var failures = 0
 
               /// Lu dans le bundle : reste juste si Feather change l'identifiant à la signature.
               private let tunnelID = Bundle.main.builtInPlugInsURL
@@ -2122,19 +2382,54 @@ jobs:
 
               var isConnected: Bool { status == .connected }
 
+              /// Serveur qui répond en ce moment, ou nil si l'état du moteur n'est pas encore lu.
+              var servingServer: Server? {
+                  if settings.mode == .native { return nativeActivated ? settings.nativeServer : nil }
+                  guard let id = state?.current?.id else { return nil }
+                  return settings.servers.first { $0.id == id }
+              }
+
+              /// Vrai quand un autre serveur que le premier est en service.
+              var isRelayed: Bool {
+                  guard settings.mode == .relay, let id = state?.current?.id, let first = settings.activeServers.first else { return false }
+                  return id != first.id
+              }
+
+              var isConnecting: Bool {
+                  isOn && settings.mode == .relay && (status == .connecting || status == .reasserting)
+              }
+
+              var tone: Tone {
+                  if !isOn { return .off }
+                  if settings.mode == .native { return nativeActivated ? .safe : .warning }
+                  guard isConnected else { return .off }
+                  return state?.allDown == true || isRelayed ? .warning : .safe
+              }
+
               var statusText: String {
-                  if !isOn { return "Protection désactivée" }
-                  if settings.mode == .native {
-                      return nativeActivated ? "Protégé par le DNS natif d'iOS" : "À activer dans les réglages d'iOS"
-                  }
+                  if !isOn { return "Protection arrêtée" }
+                  if settings.mode == .native { return nativeActivated ? "Protégé" : "À activer dans iOS" }
                   switch status {
                   case .connected:
                       if state?.allDown == true { return "Aucun serveur ne répond" }
-                      return "Protégé"
+                      return isRelayed ? "Protégé par le relais" : "Protégé"
                   case .connecting, .reasserting: return "Connexion…"
-                  case .disconnecting: return "Déconnexion…"
+                  case .disconnecting: return "Arrêt…"
                   default: return "En pause sur ce réseau"
                   }
+              }
+
+              var statusDetail: String {
+                  if !isOn { return "Toucher le cercle pour activer" }
+                  if settings.mode == .native { return settings.nativeServer?.shortLabel ?? "Aucun serveur DoH ou DoT actif" }
+                  if status == .disconnected || status == .invalid { return "D'après les règles de réseau" }
+                  guard isConnected else { return settings.activeServers.first?.shortLabel ?? "" }
+                  if let linkError { return "État du moteur illisible : \(linkError)" }
+                  guard let server = servingServer else { return "Lecture de l'état…" }
+                  if isRelayed, let first = settings.activeServers.first {
+                      return "\(server.shortLabel). \(first.name) ne répond plus"
+                  }
+                  return server.shortLabel
               }
 
               // MARK: Démarrage
@@ -2151,6 +2446,13 @@ jobs:
                       manager = try await NETunnelProviderManager.loadAllFromPreferences().first
                   } catch {
                       self.error = Self.describe(error)
+                  }
+                  if
+                      let proto = manager?.protocolConfiguration as? NETunnelProviderProtocol,
+                      let text = proto.providerConfiguration?["config"] as? String,
+                      let config = EngineConfig.decode(text), config.port != 0
+                  {
+                      link = (config.port, config.token)
                   }
                   await loadNative()
                   if settings.mode == .native {
@@ -2175,9 +2477,11 @@ jobs:
                   let previous = status
                   status = manager?.connection.status ?? .invalid
                   if status == .connected {
-                      refresh()
+                      Task { await refresh() }
                   } else {
                       state = nil
+                      linkError = nil
+                      failures = 0
                   }
                   if status == .disconnected, previous == .connecting {
                       manager?.connection.fetchLastDisconnectError { @Sendable error in
@@ -2233,7 +2537,10 @@ jobs:
 
               private func saveTunnel() async throws {
                   let manager = self.manager ?? NETunnelProviderManager()
-                  let config = try JSONEncoder().encode(settings.engine)
+                  var engine = settings.engine
+                  engine.port = Int.random(in: 49152...65000)
+                  engine.token = UUID().uuidString + UUID().uuidString
+                  let config = try JSONEncoder().encode(engine)
                   let proto = NETunnelProviderProtocol()
                   proto.providerBundleIdentifier = tunnelID
                   proto.serverAddress = "FloDNS"
@@ -2246,6 +2553,7 @@ jobs:
                   try await manager.saveToPreferences()
                   try await manager.loadFromPreferences()
                   self.manager = manager
+                  link = (engine.port, engine.token)
                   if manager.connection.status != .disconnected {
                       manager.connection.stopVPNTunnel()
                       for _ in 0..<25 where manager.connection.status != .disconnected {
@@ -2305,45 +2613,40 @@ jobs:
                       if settings.mode == .native {
                           await loadNative()
                       } else {
-                          refresh()
+                          await refresh()
                       }
                       try? await Task.sleep(for: .seconds(2))
                   }
               }
 
-              func refresh() {
-                  send(Command(cmd: "state")) { store, data in
-                      if let state = try? JSONDecoder().decode(EngineState.self, from: data) { store.state = state }
+              func refresh() async {
+                  guard let data = await remote("state") else { return }
+                  if let state = try? JSONDecoder().decode(EngineState.self, from: data) {
+                      self.state = state
+                      linkError = nil
+                      failures = 0
+                      return
+                  }
+                  failures += 1
+                  if failures >= 3 {
+                      state = nil
+                      linkError = (try? JSONDecoder().decode(TestReply.self, from: data))?.error ?? "Réponse illisible"
                   }
               }
 
-              func refreshLog() {
-                  send(Command(cmd: "log")) { store, data in
-                      if let log = try? JSONDecoder().decode(EngineLog.self, from: data) { store.log = log }
-                  }
+              func refreshLog() async {
+                  guard let data = await remote("log") else { return }
+                  if let log = try? JSONDecoder().decode(EngineLog.self, from: data) { self.log = log }
               }
 
-              func clearLog() {
-                  send(Command(cmd: "clear")) { store, _ in store.log = EngineLog() }
+              func clearLog() async {
+                  _ = await remote("clear")
+                  await refreshLog()
               }
 
-              func refreshMemory() {
-                  sendData(Data("memory".utf8)) { store, data in
-                      store.memory = Int(String(decoding: data, as: UTF8.self))
-                  }
-              }
-
-              private func send(_ command: Command, then: @escaping @MainActor @Sendable (Store, Data) -> Void) {
-                  guard let data = try? JSONEncoder().encode(command) else { return }
-                  sendData(data, then: then)
-              }
-
-              private func sendData(_ data: Data, then: @escaping @MainActor @Sendable (Store, Data) -> Void) {
-                  guard status == .connected, let session = manager?.connection as? NETunnelProviderSession else { return }
-                  try? session.sendProviderMessage(data) { @Sendable reply in
-                      guard let reply else { return }
-                      Task { @MainActor in then(self, reply) }
-                  }
+              private func remote(_ action: String) async -> Data? {
+                  guard status == .connected, let link else { return nil }
+                  return await Self.local(Command(cmd: "remote", port: link.port, token: link.token, action: action))
               }
 
               // MARK: Moteur dans l'appli : tests, liens, catalogue
@@ -2418,6 +2721,8 @@ jobs:
 
               nonisolated static func describe(_ error: Error) -> String {
                   let error = error as NSError
+          FIN
+          cat >> App/Store.swift <<'FIN'
                   return error.domain == "FloDNS" ? error.localizedDescription : "\(error.localizedDescription) (\(error.domain) \(error.code))"
               }
 
@@ -2496,7 +2801,6 @@ jobs:
               var fallbackSystem = false
               var anonymize = false
               var ephemeral = false
-              var http3 = false
               var cacheSize = 4096
               var lists: [List] = []
               var blocked: [String] = []
@@ -2512,6 +2816,20 @@ jobs:
               var logQueries = false
               var logEvents = true
               var keepDays = 7
+              var port = 0
+              var token = ""
+
+              /// Un champ absent (configuration d'une version précédente) prend sa valeur par défaut.
+              static func decode(_ text: String) -> EngineConfig? {
+                  guard
+                      let base = try? JSONEncoder().encode(EngineConfig()),
+                      var merged = try? JSONSerialization.jsonObject(with: base) as? [String: Any],
+                      let saved = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
+                  else { return nil }
+                  merged.merge(saved) { _, new in new }
+                  guard let json = try? JSONSerialization.data(withJSONObject: merged) else { return nil }
+                  return try? JSONDecoder().decode(EngineConfig.self, from: json)
+              }
 
               /// Complète les champs qui dépendent du processus : dossier de travail, relais, fuseau horaire.
               mutating func localize(folder: String) {
@@ -2525,7 +2843,6 @@ jobs:
           cat > Tunnel/PacketTunnelProvider.swift <<'FIN'
           import Network
           import NetworkExtension
-          import os
 
           private let output: flo_output = { data, length in
               guard let data else { return }
@@ -2538,12 +2855,13 @@ jobs:
 
               private let monitor = NWPathMonitor()
               private var interface = "none"
+              private var route = ""
 
               override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
                   guard
                       let proto = protocolConfiguration as? NETunnelProviderProtocol,
                       let text = proto.providerConfiguration?["config"] as? String,
-                      var config = try? JSONDecoder().decode(EngineConfig.self, from: Data(text.utf8))
+                      var config = EngineConfig.decode(text)
                   else {
                       completionHandler(Self.failure("Configuration absente. Ouvrir FloDNS et réactiver la protection."))
                       return
@@ -2585,17 +2903,7 @@ jobs:
               }
 
               override func wake() {
-                  reportNetwork()
-              }
-
-              override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
-                  if messageData == Data("memory".utf8) {
-                      completionHandler?(Data(String(os_proc_available_memory()).utf8))
-                      return
-                  }
-                  DispatchQueue.global(qos: .userInitiated).async {
-                      completionHandler?(Engine.command(messageData))
-                  }
+                  reportNetwork(moved: true)
               }
 
               private func readPackets() {
@@ -2623,24 +2931,36 @@ jobs:
                       } else {
                           self.interface = "other"
                       }
-                      self.reportNetwork()
+                      // iOS signale aussi des détails sans importance : les connexions ne sont rouvertes que si la route change.
+                      let names = path.availableInterfaces.map(\.name).filter { !$0.hasPrefix("utun") }
+                      let route = "\(path.status) \(names) \(path.gateways)"
+                      let moved = route != self.route
+                      self.route = route
+                      self.reportNetwork(moved: moved)
                   }
                   monitor.start(queue: DispatchQueue(label: "flodns.network"))
               }
 
-              private func reportNetwork() {
+              private func reportNetwork(moved: Bool) {
                   let interface = self.interface
                   guard interface == "wifi" else {
-                      Self.send(interface: interface, ssid: "")
+                      Self.send(interface: interface, ssid: "", moved: moved)
                       return
                   }
                   NEHotspotNetwork.fetchCurrent { network in
-                      Self.send(interface: interface, ssid: network?.ssid ?? "")
+                      Self.send(interface: interface, ssid: network?.ssid ?? "", moved: moved)
                   }
               }
 
-              private static func send(interface: String, ssid: String) {
-                  let command = ["cmd": "network", "iface": interface, "ssid": ssid]
+              private struct Report: Encodable {
+                  var cmd = "network"
+                  var iface: String
+                  var ssid: String
+                  var moved: Bool
+              }
+
+              private static func send(interface: String, ssid: String, moved: Bool) {
+                  let command = Report(iface: interface, ssid: ssid, moved: moved)
                   if let json = try? JSONEncoder().encode(command) {
                       _ = Engine.command(json)
                   }
@@ -2690,6 +3010,7 @@ jobs:
           	"path/filepath"
           	"runtime"
           	"runtime/debug"
+          	"slices"
           	"strconv"
           	"strings"
           	"sync"
@@ -2749,7 +3070,6 @@ jobs:
           	Reopen           bool          `json:"reopen"`
           	Anonymize        bool          `json:"anonymize"`
           	Ephemeral        bool          `json:"ephemeral"`
-          	HTTP3            bool          `json:"http3"`
           	CacheSize        int           `json:"cacheSize"`
           	Lists            []floList     `json:"lists"`
           	Blocked          []string      `json:"blocked"`
@@ -2766,6 +3086,8 @@ jobs:
           	LogEvents        bool          `json:"logEvents"`
           	KeepDays         int           `json:"keepDays"`
           	FallbackSystem   bool          `json:"fallbackSystem"`
+          	Port             int           `json:"port"`
+          	Token            string        `json:"token"`
           	TZOffset         int           `json:"tzOffset"` // Go ne connaît pas le fuseau d'iOS
           }
 
@@ -2777,14 +3099,12 @@ jobs:
           type floState struct {
           	floServer
           	stamp     stamps.ServerStamp
-          	own       floUpstream // DoT, DoQ, DoH3
+          	own       floUpstream // DoH, DoH3, DoT, DoQ
           	pick      *ServerInfo // présenté à dnscrypt-proxy pendant le traitement
           	prepMu    sync.Mutex
           	info      *ServerInfo
           	fetchedAt time.Time
-          	fails     int
           	down      bool
-          	downAt    time.Time
           	okProbes  int
           	rtt       float64
           }
@@ -2820,6 +3140,9 @@ jobs:
           	probeEvery  time.Duration
           	mu          sync.Mutex
           	current     int
+          	checkMu     sync.Mutex
+          	checkedAt   time.Time
+          	alive       bool
           	announce    bool // un relais a eu lieu, première réponse à annoncer
           	allDown     bool
           	allDownAt   time.Time
@@ -2899,34 +3222,12 @@ jobs:
           		st.own = &floDoT{server: &st.floServer}
           	case "DoQ":
           		st.own = &floDoQ{server: &st.floServer}
-          	case "DoH3":
-          		if _, err := url.Parse(s.URL); err != nil {
-          			return nil, err
-          		}
-          		st.own = &floDoH3{server: &st.floServer}
-          	case "DoH":
-          		u, err := url.Parse(s.URL)
-          		if err != nil || u.Host == "" {
+          	case "DoH", "DoH3":
+          		if u, err := url.Parse(s.URL); err != nil || u.Host == "" || u.Scheme != "https" {
           			return nil, fmt.Errorf("URL invalide : %s", s.URL)
           		}
           		proto = stamps.StampProtoTypeDoH
-          		ips := make([]net.IP, 0, len(s.IPs))
-          		for _, a := range s.IPs {
-          			if ip := ParseIP(a); ip != nil {
-          				ips = append(ips, ip)
-          			}
-          		}
-          		host := u.Host
-          		if u.Port() == "" && s.Port != 0 && s.Port != 443 {
-          			host += ":" + strconv.Itoa(s.Port)
-          		}
-          		if len(ips) > 0 {
-          			proxy.xTransport.saveCachedIPs(u.Hostname(), ips, -1*time.Second)
-          		}
-          		st.info = &ServerInfo{
-          			Proto: proto, Name: s.ID, Timeout: timeout, HostName: host,
-          			URL: &url.URL{Scheme: "https", Host: host, Path: u.Path}, rtt: ewma.NewMovingAverage(RTTEwmaDecay),
-          		}
+          		st.own = &floDoH{server: &st.floServer, h3: s.Proto == "DoH3"}
           	case "DNSCrypt", "ODoH":
           		stamp, err := stamps.NewServerStampFromString(strings.TrimSpace(s.Stamp))
           		if err != nil {
@@ -3032,6 +3333,7 @@ jobs:
           	proxy.StartProxy()
           	go e.recoverLoop()
           	go e.listLoop()
+          	go e.serve()
           	return nil
           }
 
@@ -3091,11 +3393,18 @@ jobs:
           	stale, hasStale := ps.sessionData["stale"]
           	delete(ps.sessionData, "stale")
           	ps.sessionData["flo_quiet"] = true
-          	var lastErr error
-          	for _, i := range e.order() {
+          	lastErr := errors.New("aucun serveur ne répond")
+          	// Un seul serveur sert à la fois. On ne passe au suivant qu'après une panne confirmée.
+          	for left := 2 * len(e.servers); left > 0; left-- {
+          		i, ok := e.active()
+          		if !ok {
+          			break
+          		}
           		st := e.servers[i]
           		start := time.Now()
+          		suspicion := time.AfterFunc(e.timeout/2, func() { e.check(i, start) })
           		response, err := st.exchange(proxy, ps, query, e.timeout)
+          		suspicion.Stop()
           		if err == nil {
           			delete(ps.sessionData, "flo_quiet")
           			ps.returnCode = PluginsReturnCodePass
@@ -3104,7 +3413,10 @@ jobs:
           			return response, nil
           		}
           		lastErr = err
-          		e.failure(i, err)
+          		if e.check(i, start) {
+          			// Le serveur est vivant : la connexion était morte ou ce nom est lent. Un dernier essai, sans basculer.
+          			left = min(left, 2)
+          		}
           	}
           	delete(ps.sessionData, "flo_quiet")
           	if hasStale {
@@ -3128,34 +3440,57 @@ jobs:
           	return nil, lastErr
           }
 
-          func (e *floEngine) order() []int {
+          // active rend le serveur en service, ou false s'il faut patienter (hors ligne, ou plus rien ne répond).
+          func (e *floEngine) active() (int, bool) {
           	e.mu.Lock()
           	defer e.mu.Unlock()
-          	order := make([]int, 0, len(e.servers))
-          	if e.allDown && time.Since(e.allDownAt) < floRetry {
-          		return order
+          	if !e.online || e.allDown && time.Since(e.allDownAt) < floRetry {
+          		return 0, false
           	}
-          	if e.allDown {
-          		e.allDownAt = time.Now()
-          	}
-          	if !e.servers[e.current].down {
-          		order = append(order, e.current)
-          	}
-          	for i, st := range e.servers {
-          		if i != e.current && !st.down {
-          			order = append(order, i)
-          		}
-          	}
-          	return order
+          	return e.current, true
           }
 
-          func (e *floEngine) firstUp() int {
-          	for i, st := range e.servers {
-          		if !st.down {
-          			return i
+          // check dit si le serveur en service répond encore, sur une connexion neuve. S'il est muet alors qu'un autre
+          // répond, cet autre prend le relais. Si personne ne répond, c'est le réseau : rien ne bascule.
+          func (e *floEngine) check(i int, since time.Time) bool {
+          	e.checkMu.Lock()
+          	defer e.checkMu.Unlock()
+          	e.mu.Lock()
+          	replaced := i != e.current || !e.online
+          	e.mu.Unlock()
+          	if replaced {
+          		return false
+          	}
+          	if e.checkedAt.After(since) {
+          		return e.alive
+          	}
+          	e.rebuild(time.Second)
+          	wait := max(time.Second, e.timeout/2)
+          	var err error
+          	for range max(1, e.cfg.Tries) - 1 {
+          		if _, err = floProbe(e.proxy, e.servers[i], wait); err == nil {
+          			break
           		}
           	}
-          	return -1
+          	errs := make([]error, len(e.servers))
+          	if err != nil || e.cfg.Tries < 2 {
+          		var wg sync.WaitGroup
+          		for j, st := range e.servers {
+          			wg.Go(func() { _, errs[j] = floProbe(e.proxy, st, wait) })
+          		}
+          		wg.Wait()
+          		err = errs[i]
+          		if err != nil && slices.Contains(errs, nil) {
+          			// Le réseau marche : dernière chance avant de basculer.
+          			_, err = floProbe(e.proxy, e.servers[i], time.Second)
+          			errs[i] = err
+          		}
+          	}
+          	e.checkedAt, e.alive = time.Now(), err == nil
+          	if err != nil {
+          		e.failed(i, errs)
+          	}
+          	return e.alive
           }
 
           func (e *floEngine) success(i int, elapsed time.Duration) {
@@ -3163,7 +3498,6 @@ jobs:
           	e.mu.Lock()
           	defer e.mu.Unlock()
           	st := e.servers[i]
-          	st.fails = 0
           	if st.rtt == 0 {
           		st.rtt = float64(ms)
           	} else {
@@ -3190,38 +3524,27 @@ jobs:
           	}
           }
 
-          func (e *floEngine) failure(i int, err error) {
-          	e.rebuild(5 * time.Second)
+          // failed enregistre une panne confirmée et passe au premier serveur qui vient de répondre.
+          func (e *floEngine) failed(i int, errs []error) {
           	e.mu.Lock()
           	defer e.mu.Unlock()
           	if !e.online {
           		return
           	}
-          	st := e.servers[i]
-          	st.fails++
-          	if st.down || st.fails < e.cfg.Tries {
-          		return
+          	next := slices.Index(errs, nil)
+          	for j, st := range e.servers {
+          		st.down, st.okProbes = next >= 0 && errs[j] != nil, 0
           	}
-          	st.down, st.downAt, st.okProbes = true, time.Now(), 0
-          	next := e.firstUp()
           	if next < 0 {
-          		// Tout est en panne : c'est le réseau. On repart du premier serveur sans rien basculer.
-          		for _, s := range e.servers {
-          			s.down, s.fails = false, 0
-          		}
           		e.current, e.announce, e.allDownAt = 0, false, time.Now()
           		if !e.allDown {
           			e.allDown = true
-          			e.eventLocked("Panne", "Aucun serveur ne répond", floReason(err))
+          			e.eventLocked("Panne", "Aucun serveur ne répond", floReason(errs[i]))
           		}
           		return
           	}
-          	if !e.allDown {
-          		e.eventLocked("Panne", st.Name+" ne répond plus", floReason(err))
-          	}
-          	if i == e.current {
-          		e.current, e.announce = next, !e.allDown
-          	}
+          	e.eventLocked("Panne", e.servers[i].Name+" ne répond plus", floReason(errs[i]))
+          	e.current, e.announce = next, true
           }
 
           func floReason(err error) string {
@@ -3257,10 +3580,9 @@ jobs:
           	}
           	e.lastRebuild = time.Now()
           	e.mu.Unlock()
-          	e.proxy.xTransport.rebuildTransport()
-          	pool := e.proxy.udpConnPool
-          	e.proxy.udpConnPool = NewUDPConnPool()
-          	pool.Close()
+          	// DNSCrypt et ODoH : les prises UDP ne sont plus réutilisées, les connexions inactives sont fermées.
+          	e.proxy.udpConnPool.Close()
+          	e.proxy.xTransport.transport.CloseIdleConnections()
           	for _, st := range e.servers {
           		if st.own != nil {
           			st.own.reset()
@@ -3290,6 +3612,10 @@ jobs:
           		for _, i := range targets {
           			_, err := e.probe(e.servers[i])
           			e.probed(i, err)
+          FIN
+      - name: Moteur, partie 2
+        run: |
+          cat >> Engine/flo_engine.go <<'FIN'
           		}
           	}
           }
@@ -3313,7 +3639,7 @@ jobs:
           	if st.okProbes < 3 {
           		return
           	}
-          	st.down, st.fails = false, 0
+          	st.down = false
           	if e.cfg.ReturnToFirst && i < e.current {
           		e.current, e.announce = i, false
           		e.eventLocked("Rétabli", "Retour sur "+st.Name, "3 tests réussis de suite")
@@ -3325,10 +3651,6 @@ jobs:
           	msg.ID = uint16(time.Now().UnixNano())
           	msg.RecursionDesired = true
           	msg.UDPSize = uint16(MaxDNSPacketSize)
-          FIN
-      - name: Moteur, partie 2
-        run: |
-          cat >> Engine/flo_engine.go <<'FIN'
           	if err := msg.Pack(); err != nil {
           		return 0, err
           	}
@@ -3351,11 +3673,13 @@ jobs:
           	return time.Since(start), nil
           }
 
-          func (e *floEngine) network(iface, ssid string) {
+          // network reçoit chaque changement du réseau. moved : la route a changé ou l'iPhone sort de veille.
+          func (e *floEngine) network(iface, ssid string, moved bool) {
           	e.mu.Lock()
           	changed := iface != e.iface || ssid != e.ssid
           	previous := e.iface
           	e.iface, e.ssid, e.online = iface, ssid, iface != "none"
+          	e.allDownAt = time.Time{} // nouveau réseau : on réessaie tout de suite
           	e.rule, e.excluded = "", nil
           	for _, r := range e.cfg.Rules {
           		if r.Iface != "any" && r.Iface != iface {
@@ -3381,11 +3705,8 @@ jobs:
           		default:
           			e.eventLocked("Réseau", "Passage : "+label, detail)
           		}
-          		for _, st := range e.servers {
-          			st.fails = 0
-          		}
           	}
-          	reopen := e.cfg.Reopen && e.online && previous != ""
+          	reopen := e.cfg.Reopen && e.online && previous != "" && (changed || moved)
           	e.mu.Unlock()
           	if reopen {
           		e.rebuild(time.Second)
@@ -3478,8 +3799,10 @@ jobs:
           			entries += len(l.hashes)
           		}
           	}
+          	var memory runtime.MemStats
+          	runtime.ReadMemStats(&memory)
           	return map[string]any{
-          		"servers": servers, "samples": append([]floSample{}, e.samples...),
+          		"memory": memory.Sys - memory.HeapReleased, "servers": servers, "samples": append([]floSample{}, e.samples...),
           		"total": e.total, "cached": e.cached, "blocked": e.blocked, "started": e.started.Unix(),
           		"iface": e.iface, "ssid": e.ssid, "rule": e.rule, "allDown": e.allDown,
           		"filterEntries": entries, "engine": AppVersion,
@@ -3492,8 +3815,12 @@ jobs:
           		Cmd    string    `json:"cmd"`
           		Iface  string    `json:"iface"`
           		SSID   string    `json:"ssid"`
+          		Moved  bool      `json:"moved"`
           		Path   string    `json:"path"`
           		Stamp  string    `json:"stamp"`
+          		Port   int       `json:"port"`
+          		Token  string    `json:"token"`
+          		Action string    `json:"action"`
           		Config floConfig `json:"config"`
           	}
           	reply := func(v any) []byte {
@@ -3513,6 +3840,12 @@ jobs:
           			return reply(map[string]any{"error": floReason(err)})
           		}
           		return reply(map[string]any{"ms": ms})
+          	case "remote":
+          		out, err := floRemote(cmd.Port, cmd.Token, cmd.Action)
+          		if err != nil {
+          			return reply(map[string]any{"error": err.Error()})
+          		}
+          		return out
           	case "stamp":
           		s, err := floServerFromStamp(cmd.Stamp)
           		if err != nil {
@@ -3540,7 +3873,7 @@ jobs:
           		e.saveEvents()
           		return reply(map[string]bool{"ok": true})
           	case "network":
-          		e.network(cmd.Iface, cmd.SSID)
+          		e.network(cmd.Iface, cmd.SSID, cmd.Moved)
           		return reply(map[string]bool{"ok": true})
           	}
           	return reply(map[string]string{"error": "commande inconnue"})
@@ -3598,7 +3931,7 @@ jobs:
           cat > Engine/flo_upstream.go <<'FIN'
           package main
 
-          // DoT, DoQ et DoH3 : protocoles que dnscrypt-proxy ne propose pas en amont.
+          // DoH, DoH3, DoT et DoQ. Chaque serveur garde ses propres connexions, remplaçables sans perdre de requête.
 
           import (
           	"bytes"
@@ -3620,6 +3953,9 @@ jobs:
           )
 
           var floRootCAs *x509.CertPool // nil : autorités du système
+
+          // Une connexion remplacée reste ouverte le temps que ses requêtes en cours se terminent.
+          const floGrace = 10 * time.Second
 
           var floSessions = tls.NewLRUClientSessionCache(16)
 
@@ -3836,7 +4172,7 @@ jobs:
           	d.conn = nil
           	d.mu.Unlock()
           	if conn != nil {
-          		_ = conn.CloseWithError(0, "")
+          		time.AfterFunc(floGrace, func() { _ = conn.CloseWithError(0, "") })
           	}
           }
 
@@ -3882,28 +4218,35 @@ jobs:
           	}
           }
 
-          // --- DoH3
+          // --- DoH (HTTP/2) et DoH3 (HTTP/3)
 
-          type floDoH3 struct {
+          type floDoH struct {
           	server    *floServer
+          	h3        bool
           	mu        sync.Mutex
-          	transport *http3.Transport
+          	transport http.RoundTripper
           }
 
-          func (d *floDoH3) get() *http3.Transport {
+          func (d *floDoH) get() http.RoundTripper {
           	d.mu.Lock()
           	defer d.mu.Unlock()
-          	if d.transport == nil {
+          	if d.transport != nil {
+          		return d.transport
+          	}
+          	resolve := func(ctx context.Context, addr string) ([]string, error) {
+          		host, portText, err := net.SplitHostPort(addr)
+          		if err != nil {
+          			return nil, err
+          		}
+          		port, _ := strconv.Atoi(portText)
+          		return d.server.addresses(ctx, host, port)
+          	}
+          	if d.h3 {
           		d.transport = &http3.Transport{
           			TLSClientConfig: floTLS(""),
           			QUICConfig:      floQUIC(),
           			Dial: func(ctx context.Context, addr string, tlsConf *tls.Config, conf *quic.Config) (*quic.Conn, error) {
-          				host, portText, err := net.SplitHostPort(addr)
-          				if err != nil {
-          					return nil, err
-          				}
-          				port, _ := strconv.Atoi(portText)
-          				addrs, err := d.server.addresses(ctx, host, port)
+          				addrs, err := resolve(ctx, addr)
           				if err != nil {
           					return nil, err
           				}
@@ -3912,21 +4255,42 @@ jobs:
           				}, func(c *quic.Conn) { _ = c.CloseWithError(0, "") })
           			},
           		}
+          		return d.transport
+          	}
+          	dialer := &net.Dialer{KeepAlive: -1}
+          	d.transport = &http.Transport{
+          		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+          			addrs, err := resolve(ctx, addr)
+          			if err != nil {
+          				return nil, err
+          			}
+          			return floDial(ctx, addrs, func(ctx context.Context, addr string) (net.Conn, error) {
+          				return dialer.DialContext(ctx, network, addr)
+          			}, func(c net.Conn) { c.Close() })
+          		},
+          		TLSClientConfig:    floTLS(""),
+          		ForceAttemptHTTP2:  true,
+          		DisableCompression: true,
+          		IdleConnTimeout:    30 * time.Second,
           	}
           	return d.transport
           }
 
-          func (d *floDoH3) reset() {
+          func (d *floDoH) reset() {
           	d.mu.Lock()
           	transport := d.transport
           	d.transport = nil
           	d.mu.Unlock()
-          	if transport != nil {
-          		_ = transport.Close()
+          	switch t := transport.(type) {
+          	case *http3.Transport:
+          		time.AfterFunc(floGrace, func() { _ = t.Close() })
+          	case *http.Transport:
+          		t.CloseIdleConnections()
+          		time.AfterFunc(floGrace, t.CloseIdleConnections)
           	}
           }
 
-          func (d *floDoH3) exchange(query []byte, timeout time.Duration) ([]byte, error) {
+          func (d *floDoH) exchange(query []byte, timeout time.Duration) ([]byte, error) {
           	ctx, cancel := context.WithTimeout(context.Background(), timeout)
           	defer cancel()
           	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.server.URL, bytes.NewReader(query))
@@ -4005,7 +4369,7 @@ jobs:
           	cache := cfg.CacheSize
           	fmt.Fprintf(&b, "listen_addresses = []\nmax_clients = 250\nipv4_servers = true\nipv6_servers = true\noffline_mode = true\n")
           	fmt.Fprintf(&b, "netprobe_timeout = 0\nignore_system_dns = false\nbootstrap_resolvers = []\nlog_level = 5\n")
-          	fmt.Fprintf(&b, "timeout = %d\nhttp3 = %t\ndnscrypt_ephemeral_keys = %t\n", max(500, cfg.TimeoutMs), cfg.HTTP3, cfg.Ephemeral)
+          	fmt.Fprintf(&b, "timeout = %d\ndnscrypt_ephemeral_keys = %t\n", max(500, cfg.TimeoutMs), cfg.Ephemeral)
           	fmt.Fprintf(&b, "block_ipv6 = %t\nblock_unqualified = %t\nblock_undelegated = %t\n", cfg.BlockIPv6, cfg.BlockUnqualified, cfg.BlockUndelegated)
           	fmt.Fprintf(&b, "cache = %t\ncache_size = %d\n", cache > 0, max(1, cache))
           	pairs := func(key, file string, list []floPair, check func(floPair) error) error {
@@ -4555,10 +4919,10 @@ jobs:
           	case stamps.StampProtoTypeDoH:
           		if len(stamp.Hashes) > 0 && ParseIP(host) != nil {
           			return nil, errors.New("serveur DoH sans nom de domaine, non pris en charge")
-          FIN
-          cat >> Engine/flo_filter.go <<'FIN'
           		}
           		s.Proto, s.Name = "DoH", host
+          FIN
+          cat >> Engine/flo_filter.go <<'FIN'
           		u := url.URL{Scheme: "https", Host: host, Path: stamp.Path}
           		if port != 0 && port != 443 {
           			u.Host = net.JoinHostPort(host, strconv.Itoa(port))
@@ -4656,6 +5020,118 @@ jobs:
           		}
           		output(wrap(answer))
           	}()
+          }
+          FIN
+          cat > Engine/flo_link.go <<'FIN'
+          package main
+
+          // Liaison appli-moteur en boucle locale (127.0.0.1), protégée par un jeton tiré au hasard.
+          // La messagerie d'iOS entre l'appli et l'extension ne répond pas avec une appli resignée.
+
+          import (
+          	"crypto/subtle"
+          	"encoding/binary"
+          	"encoding/json"
+          	"errors"
+          	"io"
+          	"net"
+          	"strconv"
+          	"time"
+          )
+
+          const floMaxFrame = 4 << 20
+
+          type floRequest struct {
+          	Token  string `json:"token"`
+          	Action string `json:"action"`
+          }
+
+          func floWriteFrame(w io.Writer, data []byte) error {
+          	frame := binary.BigEndian.AppendUint32(make([]byte, 0, 4+len(data)), uint32(len(data)))
+          	_, err := w.Write(append(frame, data...))
+          	return err
+          }
+
+          func floReadFrame(r io.Reader, limit uint32) ([]byte, error) {
+          	var head [4]byte
+          	if _, err := io.ReadFull(r, head[:]); err != nil {
+          		return nil, err
+          	}
+          	size := binary.BigEndian.Uint32(head[:])
+          	if size > limit {
+          		return nil, errors.New("message trop long")
+          	}
+          	data := make([]byte, size)
+          	_, err := io.ReadFull(r, data)
+          	return data, err
+          }
+
+          func (e *floEngine) serve() {
+          	if e.cfg.Port == 0 || len(e.cfg.Token) < 32 {
+          		return
+          	}
+          	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(e.cfg.Port))
+          	for {
+          		listener, err := net.Listen("tcp4", address)
+          		if err == nil {
+          			done := make(chan struct{})
+          			go func() {
+          				select {
+          				case <-e.stop:
+          				case <-done:
+          				}
+          				listener.Close()
+          			}()
+          			for {
+          				conn, err := listener.Accept()
+          				if err != nil {
+          					break
+          				}
+          				go e.answer(conn)
+          			}
+          			close(done)
+          		}
+          		select {
+          		case <-e.stop:
+          			return
+          		case <-time.After(time.Second):
+          		}
+          	}
+          }
+
+          func (e *floEngine) answer(conn net.Conn) {
+          	defer conn.Close()
+          	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+          	raw, err := floReadFrame(conn, 4096)
+          	if err != nil {
+          		return
+          	}
+          	var request floRequest
+          	if json.Unmarshal(raw, &request) != nil || subtle.ConstantTimeCompare([]byte(request.Token), []byte(e.cfg.Token)) != 1 {
+          		return
+          	}
+          	switch request.Action {
+          	case "state", "log", "clear":
+          		_ = floWriteFrame(conn, floCommand([]byte(`{"cmd":"`+request.Action+`"}`)))
+          	}
+          }
+
+          // floRemote interroge, depuis l'appli, le moteur qui tourne dans l'extension.
+          func floRemote(port int, token, action string) ([]byte, error) {
+          	conn, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 2*time.Second)
+          	if err != nil {
+          		return nil, err
+          	}
+          	defer conn.Close()
+          	_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
+          	raw, err := json.Marshal(floRequest{Token: token, Action: action})
+          	if err != nil {
+          		return nil, err
+          	}
+          	if err := floWriteFrame(conn, raw); err != nil {
+          		return nil, err
+          	}
+          	return floReadFrame(conn, floMaxFrame)
           }
           FIN
           cat > Engine/flo_export.go <<'FIN'
