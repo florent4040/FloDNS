@@ -22,7 +22,7 @@ jobs:
           settings:
             base:
               SWIFT_VERSION: "5.0"
-              MARKETING_VERSION: "0.4.1"
+              MARKETING_VERSION: "0.5.0"
               CURRENT_PROJECT_VERSION: "1"
               TARGETED_DEVICE_FAMILY: "1"
               SWIFT_OBJC_BRIDGING_HEADER: Engine/Bridge.h
@@ -229,6 +229,32 @@ jobs:
                   await store.refresh()
                   let text = "\(store.statusText). \(store.statusDetail)"
                   return .result(value: text, dialog: "\(text)")
+              }
+          }
+
+          struct ProfileNames: DynamicOptionsProvider {
+              func results() async throws -> [String] {
+                  await MainActor.run { Store.shared.settings.profiles.map(\.name) }
+              }
+          }
+
+          struct ProfileIntent: AppIntent {
+              static let title: LocalizedStringResource = "Changer de profil"
+              static let description = IntentDescription("Passe FloDNS sur un autre profil de serveurs.")
+
+              @Parameter(title: "Profil", optionsProvider: ProfileNames())
+              var name: String
+
+              @MainActor
+              func perform() async throws -> some IntentResult & ProvidesDialog {
+                  let store = Store.shared
+                  await store.ready()
+                  guard let profile = store.settings.profiles.first(where: { $0.name == name }) else {
+                      throw Problem(message: "Aucun profil nommé « \(name) ».")
+                  }
+                  await store.use(profile)
+                  if let message = store.error { throw Problem(message: message) }
+                  return .result(dialog: "Profil \(profile.name) activé.")
               }
           }
 
@@ -840,6 +866,10 @@ jobs:
 
               private var links: some View {
                   Card {
+                      if store.settings.profiles.count > 1 {
+                          ProfileMenu()
+                          Divider().padding(.vertical, 12)
+                      }
                       if store.isConnected, let rule = store.state?.rule, !rule.isEmpty {
                           HStack {
                               Described(title: "Règle active", symbol: "arrow.triangle.branch")
@@ -1086,7 +1116,8 @@ jobs:
                   let serving = store.isConnected && live == "current" && store.state?.allDown != true
                   let failed = store.isConnected && live == "down"
                   let color: Color = serving ? store.tone.color : (failed ? Color.relay : Color.white.opacity(0.18))
-                  let label = serving ? "En service" : (failed ? "En panne" : "En attente")
+                  let elsewhere = store.isConnected && live == "off"
+                  let label = serving ? "En service" : (failed ? "En panne" : (elsewhere ? "Autre réseau" : "En attente"))
                   let line = Color.white.opacity(0.18)
                   return VStack(spacing: 6) {
                       ZStack {
@@ -1154,7 +1185,7 @@ jobs:
                       }
                       LatencyChart(
                           samples: store.state?.samples ?? [], servers: store.settings.servers,
-                          primary: store.settings.activeServers.first?.id, notice: notice
+                          primary: store.state?.first, notice: notice
                       )
                       .frame(height: 130)
                       .padding(.top, 12)
@@ -1184,14 +1215,14 @@ jobs:
                   var result: [Segment] = []
                   for sample in samples {
                       if let last = result.last, last.server == sample.server, let end = last.points.last, sample.t - end.t < 300 {
-                          result[result.count - 1].points.append(sample)
-                      } else {
-                          result.append(Segment(id: result.count, server: sample.server, points: [sample]))
-                      }
           FIN
       - name: Appli, partie 4
         run: |
           cat >> App/StatusView.swift <<'FIN'
+                          result[result.count - 1].points.append(sample)
+                      } else {
+                          result.append(Segment(id: result.count, server: sample.server, points: [sample]))
+                      }
                   }
                   return result
               }
@@ -1294,6 +1325,8 @@ jobs:
               }
           }
           FIN
+      - name: Appli, partie 5
+        run: |
           cat > App/ServersView.swift <<'FIN'
           import SwiftUI
 
@@ -1309,19 +1342,37 @@ jobs:
                   NavigationStack {
                       GlassList {
                           Section {
+                              ProfileMenu()
+                              NavigationLink {
+                                  ProfilesView()
+                              } label: {
+                                  Described(
+                                      title: "Gérer les profils", detail: "Plusieurs jeux de serveurs, à dupliquer et à changer en un geste",
+                                      symbol: "square.stack.3d.up.fill")
+                              }
+                          }
+                          Section {
                               ForEach($store.settings.servers) { $server in
                                   NavigationLink {
                                       ServerDetail(id: server.id)
                                   } label: {
                                       ServerRow(server: $server, rank: rank(server))
                                   }
+                                  .swipeActions(edge: .leading) {
+                                      Button("Dupliquer", systemImage: "plus.square.on.square") { store.settings.duplicateServer(server.id) }
+                                          .tint(Color.flo)
+                                  }
+                                  .swipeActions(edge: .trailing) {
+                                      Button("Supprimer", systemImage: "trash", role: .destructive) {
+                                          store.settings.servers.removeAll { $0.id == server.id }
+                                      }
+                                  }
                               }
                               .onMove { store.settings.servers.move(fromOffsets: $0, toOffset: $1) }
-                              .onDelete { store.settings.servers.remove(atOffsets: $0) }
                           } header: {
                               Text("Mes serveurs")
                           } footer: {
-                              Text("Le premier serveur actif est utilisé. S'il ne répond plus, le suivant prend le relais. Appuyer longuement et glisser pour changer l'ordre.")
+                              Text("Le premier serveur actif est utilisé. S'il ne répond plus, le suivant prend le relais. Appuyer longuement et glisser pour changer l'ordre, balayer vers la droite pour dupliquer.")
                           }
                           if !suggestions.isEmpty {
                               Section("Même philosophie") {
@@ -1390,7 +1441,7 @@ jobs:
               }
 
               private func restore() {
-                  let missing = Server.preselection.filter { !store.has($0) }
+                  let missing = Server.preselection.filter { preset in !store.settings.servers.contains { $0.id == preset.id } }
                   store.settings.servers.append(contentsOf: missing)
               }
 
@@ -1473,6 +1524,8 @@ jobs:
 
                   Section {
                       TextField("Nom", text: $server.name)
+                      TextField("Pays, facultatif", text: $server.place)
+                      TextField("Note, facultative", text: $server.note)
                       if server.proto.usesURL {
                           TextField("https://dns.exemple.org/dns-query", text: $server.url)
                               .keyboardType(.URL)
@@ -1495,12 +1548,45 @@ jobs:
 
                   if !server.proto.usesStamp {
                       Section {
+                          Picker("Utiliser", selection: $server.ipMode) {
+                              ForEach(IPMode.allCases) { Text($0.label).tag($0) }
+                          }
                           TextRows(items: $server.ips, prompt: "192.0.2.1 ou 2001:db8::1")
+                          if !server.ips.isEmpty, server.usableIPs.isEmpty {
+                              Text("Aucune adresse ne correspond à « \(server.ipMode.label) ».").foregroundStyle(Color.relay)
+                          }
                       } header: {
                           Text("Adresses IP")
                       } footer: {
-                          Text("Facultatif. Avec une adresse IP, le serveur est joint sans passer par le DNS de l'opérateur.")
+                          Text("Adresses facultatives. Avec elles, le serveur est joint sans passer par le DNS de l'opérateur.")
                       }
+                  }
+
+                  Section {
+                      Picker("Utiliser sur", selection: $server.network) {
+                          ForEach(Rule.Interface.allCases) { Text($0 == .any ? "Tous les réseaux" : $0.label).tag($0) }
+                      }
+                      Picker("Délai avant bascule", selection: $server.timeout) {
+                          Text("Réglage général").tag(0)
+                          ForEach([1, 2, 3, 5, 8, 12], id: \.self) { Text("\($0) s").tag($0) }
+                      }
+                      if server.proto == .doh3 || server.mobileProto == .doh3 {
+                          Toggle(isOn: $server.fallsBack) {
+                              Described(title: "Continuer en DoH", detail: "Si DoH3 ne passe pas. Sinon, passage direct au serveur suivant")
+                          }
+                      }
+                      if server.proto.usesURL {
+                          Toggle(isOn: $server.usesGet) {
+                              Described(title: "Requêtes en GET", detail: "Pour un serveur DoH qui refuse POST")
+                          }
+                      }
+                      if server.proto == .doh || server.proto == .dot {
+                          Toggle("TLS 1.3 uniquement", isOn: $server.requiresTLS13)
+                      }
+                  } header: {
+                      Text("Utilisation")
+                  } footer: {
+                      Text("Si aucun serveur actif ne convient au réseau en cours, FloDNS les utilise tous plutôt que de couper Internet.")
                   }
 
                   Section {
@@ -1596,6 +1682,10 @@ jobs:
                           }
                       }
                       Section {
+                          Button("Dupliquer ce serveur") {
+                              store.settings.duplicateServer(id)
+                              dismiss()
+                          }
                           Button("Supprimer ce serveur", role: .destructive) {
                               dismiss()
                               store.settings.servers.removeAll { $0.id == id }
@@ -1672,8 +1762,98 @@ jobs:
               }
           }
           FIN
-      - name: Appli, partie 5
+      - name: Appli, partie 6
         run: |
+          cat > App/ProfilesView.swift <<'FIN'
+          import SwiftUI
+
+          /// Profils : chacun a ses serveurs, leur ordre, et ses réglages de bascule et de confidentialité.
+          struct ProfilesView: View {
+              @Environment(Store.self) private var store
+              @State private var renaming: String?
+              @State private var name = ""
+
+              var body: some View {
+                  GlassList {
+                      Section {
+                          ForEach(store.settings.profiles) { profile in
+                              row(profile)
+                                  .swipeActions(edge: .leading) {
+                                      Button("Dupliquer", systemImage: "plus.square.on.square") { store.settings.duplicateProfile(profile.id) }
+                                          .tint(Color.flo)
+                                  }
+                                  .swipeActions(edge: .trailing) {
+                                      if store.settings.profiles.count > 1 {
+                                          Button("Supprimer", systemImage: "trash", role: .destructive) { store.settings.deleteProfile(profile.id) }
+                                      }
+                                      Button("Renommer", systemImage: "pencil") { rename(profile) }
+                                  }
+                          }
+                          Button("Nouveau profil") { store.settings.duplicateProfile(store.settings.profileID) }
+                      } footer: {
+                          Text("Un profil garde ses serveurs, leur ordre, la bascule et la confidentialité. Les règles et les filtres sont communs. Un nouveau profil part d'une copie du profil actif. Balayer une ligne pour dupliquer, renommer ou supprimer.")
+                      }
+                  }
+                  .navigationTitle("Profils")
+                  .navigationBarTitleDisplayMode(.inline)
+                  .alert("Nom du profil", isPresented: isRenaming) {
+                      TextField("Nom", text: $name)
+                      Button("Enregistrer") {
+                          if let id = renaming { store.settings.renameProfile(id, to: name) }
+                          renaming = nil
+                      }
+                      Button("Annuler", role: .cancel) { renaming = nil }
+                  }
+              }
+
+              private var isRenaming: Binding<Bool> {
+                  Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })
+              }
+
+              private func rename(_ profile: Profile) {
+                  name = profile.name
+                  renaming = profile.id
+              }
+
+              private func row(_ profile: Profile) -> some View {
+                  let active = profile.id == store.settings.profileID
+                  let servers = active ? store.settings.servers : profile.servers
+                  let names = servers.filter(\.enabled).map(\.name).joined(separator: ", ")
+                  return Button {
+                      store.settings.switchProfile(to: profile.id)
+                  } label: {
+                      HStack {
+                          Described(
+                              title: profile.name, detail: names.isEmpty ? "Aucun serveur actif" : names,
+                              symbol: active ? "checkmark" : "person.crop.rectangle.stack")
+                          Spacer(minLength: 0)
+                      }
+                      .contentShape(Rectangle())
+                  }
+                  .buttonStyle(.plain)
+                  .accessibilityAddTraits(active ? .isSelected : [])
+              }
+          }
+
+          /// Choix rapide du profil. Absent avec un seul profil.
+          struct ProfileMenu: View {
+              @Environment(Store.self) private var store
+
+              var body: some View {
+                  if store.settings.profiles.count > 1 {
+                      HStack {
+                          Described(title: "Profil", symbol: "person.crop.rectangle.stack")
+                          Spacer()
+                          Menu(store.settings.profileName) {
+                              ForEach(store.settings.profiles) { profile in
+                                  Button(profile.name) { store.settings.switchProfile(to: profile.id) }
+                              }
+                          }
+                      }
+                  }
+              }
+          }
+          FIN
           cat > App/RulesView.swift <<'FIN'
           import NetworkExtension
           import SwiftUI
@@ -1689,9 +1869,17 @@ jobs:
                           Section {
                               ForEach(store.settings.rules) { rule in
                                   NavigationLink(value: rule.id) { RuleRow(rule: rule) }
+                                      .swipeActions(edge: .leading) {
+                                          Button("Dupliquer", systemImage: "plus.square.on.square") { store.settings.duplicateRule(rule.id) }
+                                              .tint(Color.flo)
+                                      }
+                                      .swipeActions(edge: .trailing) {
+                                          Button("Supprimer", systemImage: "trash", role: .destructive) {
+                                              store.settings.rules.removeAll { $0.id == rule.id }
+                                          }
+                                      }
                               }
                               .onMove { store.settings.rules.move(fromOffsets: $0, toOffset: $1) }
-                              .onDelete { store.settings.rules.remove(atOffsets: $0) }
                               Button("Ajouter une règle", action: add)
                           } footer: {
                               Text("Choisir quand FloDNS s'applique selon le réseau. La première règle qui correspond l'emporte. Exemple : ne pas appliquer sur le Wi-Fi de la maison.")
@@ -1797,6 +1985,10 @@ jobs:
                           Text("Toutes les conditions remplies doivent correspondre. L'URL de test doit répondre avec le code 200.")
                       }
                       Section {
+                          Button("Dupliquer la règle") {
+                              store.settings.duplicateRule(id)
+                              dismiss()
+                          }
                           Button("Supprimer la règle", role: .destructive) {
                               dismiss()
                               store.settings.rules.removeAll { $0.id == id }
@@ -1838,6 +2030,8 @@ jobs:
               }
           }
           FIN
+      - name: Appli, partie 7
+        run: |
           cat > App/FiltersView.swift <<'FIN'
           import SwiftUI
 
@@ -1991,8 +2185,16 @@ jobs:
                                   title: schedule.name,
                                   detail: summary(schedule))
                           }
+                          .swipeActions(edge: .leading) {
+                              Button("Dupliquer", systemImage: "plus.square.on.square") { store.settings.duplicateSchedule(schedule.id) }
+                                  .tint(Color.flo)
+                          }
+                          .swipeActions(edge: .trailing) {
+                              Button("Supprimer", systemImage: "trash", role: .destructive) {
+                                  store.settings.schedules.removeAll { $0.id == schedule.id }
+                              }
+                          }
                       }
-                      .onDelete { store.settings.schedules.remove(atOffsets: $0) }
                       Button("Ajouter un horaire") { store.settings.schedules.append(Schedule()) }
                   }
                   .navigationTitle("Horaires")
@@ -2056,19 +2258,36 @@ jobs:
               }
           }
           FIN
-      - name: Appli, partie 6
-        run: |
           cat > App/JournalView.swift <<'FIN'
           import SwiftUI
 
           struct JournalView: View {
               private enum Content: String, CaseIterable {
+                  case all = "Tout"
                   case queries = "Requêtes"
                   case events = "Événements"
               }
 
+              private enum Status: String, CaseIterable {
+                  case all = "Toutes"
+                  case blocked = "Bloquées"
+                  case error = "Échouées"
+                  case cache = "En mémoire"
+                  case ok = "Résolues"
+
+                  var code: String? {
+                      switch self {
+                      case .all: nil
+                      case .blocked: "blocked"
+                      case .error: "error"
+                      case .cache: "cache"
+                      case .ok: "ok"
+                      }
+                  }
+              }
+
               private struct Row: Identifiable {
-                  let id: Int
+                  let id: String
                   let title: String
                   let detail: String
                   let status: String
@@ -2078,11 +2297,13 @@ jobs:
               }
 
               @Environment(Store.self) private var store
-              @State private var content = Content.events
+              @State private var content = Content.all
+              @State private var status = Status.all
               @State private var search = ""
               @State private var clearing = false
 
               var body: some View {
+                  @Bindable var store = store
                   NavigationStack {
                       List {
                           Picker("Contenu du journal", selection: $content) {
@@ -2102,6 +2323,20 @@ jobs:
                       .searchable(text: $search, prompt: "Rechercher")
                       .navigationTitle("Journal")
                       .toolbar {
+                          ToolbarItem(placement: .topBarLeading) {
+                              Menu {
+                                  Picker("Niveau du journal", selection: $store.settings.logLevel) {
+                                      ForEach(LogLevel.allCases) { Text($0.label).tag($0) }
+                                  }
+                                  .pickerStyle(.menu)
+                                  Picker("Requêtes affichées", selection: $status) {
+                                      ForEach(Status.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                                  }
+                                  .pickerStyle(.menu)
+                              } label: {
+                                  Label("Niveau et filtre", systemImage: "line.3.horizontal.decrease")
+                              }
+                          }
                           ToolbarItemGroup(placement: .topBarTrailing) {
                               ShareLink(item: export) { Label("Exporter", systemImage: "square.and.arrow.up") }
                                   .disabled(rows.isEmpty)
@@ -2153,14 +2388,24 @@ jobs:
                   if store.settings.mode == .native { return "Le journal fonctionne avec le mode Relais automatique." }
                   if let reason = store.linkError { return "Le moteur ne répond pas à l'appli : \(reason)" }
                   if !store.isConnected { return "Le journal se lit quand la protection est active." }
-                  if content == .queries && !store.settings.logQueries {
-                      return "L'enregistrement des requêtes est désactivé. Il s'active dans Réglages, Journal."
+                  if content == .queries, search.isEmpty {
+                      if store.settings.logLevel.rawValue < LogLevel.normal.rawValue {
+                          return "Le niveau « \(store.settings.logLevel.label) » n'enregistre pas les requêtes. Il se change en haut à gauche."
+                      }
+                      if store.settings.logLevel == .normal {
+                          return "Le niveau Normal n'enregistre que les requêtes bloquées ou échouées. Pour toutes les voir, choisir Détaillé en haut à gauche."
+                      }
                   }
                   return search.isEmpty ? "Les prochaines entrées apparaîtront ici." : "Aucun résultat pour « \(search) »."
               }
 
               private var rows: [Row] {
-                  let all = content == .events ? eventRows : queryRows
+                  let all: [Row]
+                  switch content {
+                  case .events: all = eventRows
+                  case .queries: all = queryRows
+                  case .all: all = (eventRows + queryRows).sorted { $0.date > $1.date }
+                  }
                   guard !search.isEmpty else { return all }
                   return all.filter {
                       $0.title.localizedCaseInsensitiveContains(search) || $0.detail.localizedCaseInsensitiveContains(search)
@@ -2168,17 +2413,19 @@ jobs:
               }
 
               private var eventRows: [Row] {
-                  store.log.events.enumerated().reversed().map { index, event in
+                  let events = (store.log.events + store.log.details).sorted { $0.t < $1.t }
+                  return events.enumerated().reversed().map { index, event in
                       Row(
-                          id: index, title: event.title, detail: event.detail, status: event.kind,
+                          id: "e\(index)", title: event.title, detail: event.detail, status: event.kind,
                           color: color(event.kind), symbol: symbol(event.kind), date: Date(timeIntervalSince1970: TimeInterval(event.t)))
                   }
               }
 
               private var queryRows: [Row] {
-                  store.log.queries.enumerated().reversed().map { index, query in
+                  let queries = store.log.queries.filter { status.code == nil || $0.status == status.code }
+                  return queries.enumerated().reversed().map { index, query in
                       Row(
-                          id: index, title: query.name, detail: "\(query.source), \(query.type)", status: label(query),
+                          id: "q\(index)", title: query.name, detail: "\(query.source), \(query.type)", status: label(query),
                           color: color(query.status), symbol: symbol(query.status), date: Date(timeIntervalSince1970: TimeInterval(query.t)))
                   }
               }
@@ -2195,6 +2442,7 @@ jobs:
               private func color(_ kind: String) -> Color {
                   switch kind {
                   case "Panne", "Relais", "Erreur", "blocked", "error": .relay
+                  case "Détail": Color(white: 0.7)
                   case "Réseau": Color(red: 0.55, green: 0.66, blue: 1)
                   default: .flo
                   }
@@ -2210,6 +2458,7 @@ jobs:
                   case "cache": "bolt.fill"
                   case "Filtres": "line.3.horizontal.decrease"
                   case "Mise à jour": "arrow.down"
+                  case "Détail": "ladybug.fill"
                   default: "arrow.up.right"
                   }
               }
@@ -2228,6 +2477,8 @@ jobs:
               }
           }
           FIN
+      - name: Appli, partie 8
+        run: |
           cat > App/SettingsView.swift <<'FIN'
           import AppIntents
           import SwiftUI
@@ -2267,17 +2518,18 @@ jobs:
                           Text("Une réponse en mémoire évite une requête réseau. Les serveurs de secours ne sont testés qu'en cas de panne.")
                       }
                       Section {
-                          Toggle("Événements", isOn: $store.settings.logEvents)
-                          Toggle(isOn: $store.settings.logQueries) {
-                              Described(title: "Requêtes", detail: "Garde les 500 dernières, avec les sites consultés, sur cet iPhone")
+                          Picker("Niveau", selection: $store.settings.logLevel) {
+                              ForEach(LogLevel.allCases) { Text($0.label).tag($0) }
                           }
-                          Picker("Conserver", selection: $store.settings.keepDays) {
+                          Picker("Conserver les événements", selection: $store.settings.keepDays) {
                               Text("1 jour").tag(1)
                               Text("7 jours").tag(7)
                               Text("30 jours").tag(30)
                           }
                       } header: {
                           Text("Journal")
+                      } footer: {
+                          Text(store.settings.logLevel.help + " Tout reste sur cet iPhone. Les requêtes, 1 000 au plus, ne sont jamais écrites sur le disque.")
                       }
                       Section {
                           ShareLink("Exporter la configuration", item: AppSettings.file)
@@ -2361,7 +2613,7 @@ jobs:
                   } header: {
                       Text("Alertes et accès")
                   } footer: {
-                      Text("Raccourcis et Siri : activer, arrêter, mettre les filtres en pause, obtenir l'état.")
+                      Text("Raccourcis et Siri : activer, arrêter, mettre les filtres en pause, changer de profil, obtenir l'état.")
                   }
               }
 
@@ -2440,7 +2692,7 @@ jobs:
               }
           }
           FIN
-      - name: Appli, partie 7
+      - name: Appli, partie 9
         run: |
           cat > App/Settings.swift <<'FIN'
           import Foundation
@@ -2471,6 +2723,22 @@ jobs:
               }
           }
 
+          enum IPMode: String, Codable, CaseIterable, Identifiable {
+              case all = ""
+              case v4, v6, v4first, v6first
+
+              var id: String { rawValue }
+              var label: String {
+                  switch self {
+                  case .all: "IPv4 et IPv6"
+                  case .v4: "IPv4 seulement"
+                  case .v6: "IPv6 seulement"
+                  case .v4first: "IPv4 d'abord"
+                  case .v6first: "IPv6 d'abord"
+                  }
+              }
+          }
+
           struct Server: Codable, Identifiable, Equatable, Hashable {
               var id = UUID().uuidString
               var name = ""
@@ -2487,15 +2755,53 @@ jobs:
               var enabled = true
               /// Protocole en réseau mobile, nil pour garder le même partout.
               var mobileProto: Proto?
+              /// Serveur d'origine d'une copie : garde la liste des protocoles qu'il propose.
+              var base: String?
+              var ipMode = IPMode.all
+              var network = Rule.Interface.any
+              /// Secondes avant de soupçonner une panne, 0 pour le réglage général.
+              var timeout = 0
+              var usesGet = false
+              /// Un serveur DoH3 continue en DoH quand DoH3 ne passe pas.
+              var fallsBack = true
+              var requiresTLS13 = false
 
               var subtitle: String {
-                  [place, proto.rawValue, note].filter { !$0.isEmpty }.joined(separator: ", ")
+                  var parts = [place, proto.rawValue, note]
+                  if !proto.usesStamp, ipMode != .all { parts.append(ipMode.label) }
+                  if network != .any { parts.append(network == .wifi ? "Wi-Fi seulement" : "réseau mobile seulement") }
+                  return parts.filter { !$0.isEmpty }.joined(separator: ", ")
               }
 
               var shortLabel: String { "\(name), \(proto.rawValue)" }
 
               var flag: String? {
-                  ["Suisse": "🇨🇭", "Autriche": "🇦🇹", "Finlande": "🇫🇮", "Tchéquie": "🇨🇿", "Luxembourg": "🇱🇺"][place]
+                  Self.flags[place.trimmingCharacters(in: .whitespaces).lowercased()]
+              }
+
+              /// « suisse » donne 🇨🇭, pour tous les pays.
+              private static let flags: [String: String] = {
+                  let french = Locale(identifier: "fr_FR")
+                  var result: [String: String] = [:]
+                  for region in Locale.Region.isoRegions where region.identifier.count == 2 {
+                      guard let name = french.localizedString(forRegionCode: region.identifier) else { continue }
+                      let letters = region.identifier.unicodeScalars.compactMap { Unicode.Scalar(127_397 + $0.value) }
+                      result[name.lowercased()] = String(String.UnicodeScalarView(letters))
+                  }
+                  return result
+              }()
+
+              /// Adresses utilisables, selon le choix IPv4 ou IPv6.
+              var usableIPs: [String] {
+                  let v4 = ips.filter { !$0.contains(":") }
+                  let v6 = ips.filter { $0.contains(":") }
+                  switch ipMode {
+                  case .all: return ips
+                  case .v4: return v4
+                  case .v6: return v6
+                  case .v4first: return v4 + v6
+                  case .v6first: return v6 + v4
+                  }
               }
 
               var isComplete: Bool {
@@ -2509,10 +2815,48 @@ jobs:
                   EngineConfig.Server(
                       id: id, name: name, proto: proto.rawValue, url: url, host: host, ips: ips,
                       port: port, stamp: stamp, dnssec: dnssec, nolog: nolog,
-                      mobileProto: proto.usesStamp ? "" : mobileProto?.rawValue ?? "")
+                      mobileProto: proto.usesStamp ? "" : mobileProto?.rawValue ?? "", ipMode: ipMode.rawValue,
+                      network: network == .any ? "" : network.rawValue, timeoutMs: timeout * 1000, get: usesGet,
+                      noFallback: !fallsBack, tls13: requiresTLS13)
               }
 
               init() {}
+
+              /// Une option ajoutée dans une nouvelle version prend sa valeur par défaut.
+              init(from decoder: Decoder) throws {
+                  let values = try decoder.container(keyedBy: CodingKeys.self)
+                  id = try values.decode(String.self, forKey: .id)
+                  name = try values.decode(String.self, forKey: .name)
+                  proto = try values.decode(Proto.self, forKey: .proto)
+                  place = try values.decodeIfPresent(String.self, forKey: .place) ?? ""
+                  note = try values.decodeIfPresent(String.self, forKey: .note) ?? ""
+                  url = try values.decodeIfPresent(String.self, forKey: .url) ?? ""
+                  host = try values.decodeIfPresent(String.self, forKey: .host) ?? ""
+                  ips = try values.decodeIfPresent([String].self, forKey: .ips) ?? []
+                  port = try values.decodeIfPresent(Int.self, forKey: .port) ?? 0
+                  stamp = try values.decodeIfPresent(String.self, forKey: .stamp) ?? ""
+                  dnssec = try values.decodeIfPresent(Bool.self, forKey: .dnssec) ?? true
+                  nolog = try values.decodeIfPresent(Bool.self, forKey: .nolog) ?? true
+                  enabled = try values.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+                  mobileProto = try values.decodeIfPresent(Proto.self, forKey: .mobileProto)
+                  base = try values.decodeIfPresent(String.self, forKey: .base)
+                  ipMode = try values.decodeIfPresent(IPMode.self, forKey: .ipMode) ?? .all
+                  network = try values.decodeIfPresent(Rule.Interface.self, forKey: .network) ?? .any
+                  timeout = try values.decodeIfPresent(Int.self, forKey: .timeout) ?? 0
+                  usesGet = try values.decodeIfPresent(Bool.self, forKey: .usesGet) ?? false
+                  fallsBack = try values.decodeIfPresent(Bool.self, forKey: .fallsBack) ?? true
+                  requiresTLS13 = try values.decodeIfPresent(Bool.self, forKey: .requiresTLS13) ?? false
+              }
+
+              /// Copie indépendante, désactivée pour ne rien changer avant d'être réglée.
+              func copy(named name: String) -> Server {
+                  var copy = self
+                  copy.id = UUID().uuidString
+                  copy.base = base ?? id
+                  copy.name = name
+                  copy.enabled = false
+                  return copy
+              }
 
               init(
                   id: String, name: String, place: String, note: String, proto: Proto, url: String = "", host: String = "",
@@ -2558,7 +2902,7 @@ jobs:
 
               /// Protocoles à proposer : ceux du serveur s'il est connu, sinon tous.
               var protos: [Proto] {
-                  let known = Self.offered[id] ?? Proto.allCases
+                  let known = Self.offered[base ?? id] ?? Proto.allCases
                   return known.contains(proto) ? known : [proto] + known
               }
 
@@ -2680,15 +3024,67 @@ jobs:
               }
           }
 
+          /// « Digitale » donne « Digitale 2 », puis « Digitale 3 ».
+          func nextName(_ name: String, among names: [String]) -> String {
+              var words = name.split(separator: " ").map(String.init)
+              if words.count > 1, let last = words.last, Int(last) != nil { words.removeLast() }
+              let stem = words.joined(separator: " ")
+              var number = 2
+              while names.contains("\(stem) \(number)") { number += 1 }
+              return "\(stem) \(number)"
+          }
+
+          struct Profile: Codable, Identifiable, Equatable {
+              var id = UUID().uuidString
+              var name: String
+              var servers: [Server]
+              var timeout = 3
+              var tries = 2
+              var returnToFirst = true
+              var reopen = true
+              var fallbackSystem = false
+              var requireDNSSEC = true
+              var requireNoLog = true
+              var anonymize = false
+              var ephemeral = false
+          }
+
+          enum LogLevel: Int, Codable, CaseIterable, Identifiable {
+              case none, major, normal, detailed, debug
+
+              var id: Int { rawValue }
+              var label: String {
+                  switch self {
+                  case .none: "Aucun"
+                  case .major: "Essentiel"
+                  case .normal: "Normal"
+                  case .detailed: "Détaillé"
+                  case .debug: "Débogage"
+                  }
+              }
+              var help: String {
+                  switch self {
+                  case .none: "Rien n'est enregistré."
+                  case .major: "Pannes, relais et erreurs."
+                  case .normal: "En plus : réseau, protocole, filtres, et requêtes bloquées ou échouées."
+                  case .detailed: "En plus : toutes les requêtes, donc les sites consultés."
+                  case .debug: "En plus : chaque essai et chaque contrôle du moteur. À réserver à la recherche d'un problème."
+                  }
+              }
+          }
+
           struct AppSettings: Codable, Equatable {
               enum Mode: String, Codable {
                   case relay, native
               }
 
               var mode = Mode.relay
+              /// Serveurs du profil actif. Sa copie dans profiles n'est mise à jour qu'au changement de profil.
               var servers = Server.preselection
-              /// Format des réglages : 1 depuis la 0.3.2, 2 depuis la 0.4.0.
-              var revision = 2
+              var profiles = [Profile(id: "main", name: "Principal", servers: Server.preselection)]
+              var profileID = "main"
+              /// Format des réglages : 1 depuis la 0.3.2, 2 depuis la 0.4.0, 3 depuis la 0.5.0.
+              var revision = 3
               var rules: [Rule] = []
               var applyByDefault = true
 
@@ -2726,8 +3122,7 @@ jobs:
               var blockUnqualified = true
               var blockUndelegated = true
 
-              var logEvents = true
-              var logQueries = false
+              var logLevel = LogLevel.normal
               var keepDays = 7
               var blockStats = false
               var notify = false
@@ -2735,6 +3130,91 @@ jobs:
               var checkUpdates = true
               /// Heures entre deux recherches de mise à jour.
               var updateHours = 24
+
+              // MARK: Profils
+
+              var profileName: String { profiles.first { $0.id == profileID }?.name ?? "" }
+
+              private mutating func storeProfile() {
+                  guard let index = profiles.firstIndex(where: { $0.id == profileID }) else { return }
+                  profiles[index] = Profile(
+                      id: profileID, name: profiles[index].name, servers: servers, timeout: timeout, tries: tries,
+                      returnToFirst: returnToFirst, reopen: reopen, fallbackSystem: fallbackSystem, requireDNSSEC: requireDNSSEC,
+                      requireNoLog: requireNoLog, anonymize: anonymize, ephemeral: ephemeral)
+          FIN
+      - name: Appli, partie 10
+        run: |
+          cat >> App/Settings.swift <<'FIN'
+              }
+
+              mutating func switchProfile(to id: String) {
+                  guard id != profileID, let profile = profiles.first(where: { $0.id == id }) else { return }
+                  storeProfile()
+                  profileID = id
+                  servers = profile.servers
+                  timeout = profile.timeout
+                  tries = profile.tries
+                  returnToFirst = profile.returnToFirst
+                  reopen = profile.reopen
+                  fallbackSystem = profile.fallbackSystem
+                  requireDNSSEC = profile.requireDNSSEC
+                  requireNoLog = profile.requireNoLog
+                  anonymize = profile.anonymize
+                  ephemeral = profile.ephemeral
+              }
+
+              mutating func duplicateProfile(_ id: String) {
+                  storeProfile()
+                  guard let index = profiles.firstIndex(where: { $0.id == id }) else { return }
+                  var copy = profiles[index]
+                  copy.id = UUID().uuidString
+                  copy.name = nextName(copy.name, among: profiles.map(\.name))
+                  profiles.insert(copy, at: index + 1)
+              }
+
+              mutating func renameProfile(_ id: String, to name: String) {
+                  let name = name.trimmingCharacters(in: .whitespaces)
+                  guard !name.isEmpty, let index = profiles.firstIndex(where: { $0.id == id }) else { return }
+                  profiles[index].name = name
+              }
+
+              mutating func deleteProfile(_ id: String) {
+                  guard profiles.count > 1 else { return }
+                  if id == profileID, let other = profiles.first(where: { $0.id != id }) { switchProfile(to: other.id) }
+                  profiles.removeAll { $0.id == id }
+              }
+
+              // MARK: Copies
+
+              mutating func duplicateServer(_ id: String) {
+                  guard let index = servers.firstIndex(where: { $0.id == id }) else { return }
+                  let name = nextName(servers[index].name, among: servers.map(\.name))
+                  servers.insert(servers[index].copy(named: name), at: index + 1)
+              }
+
+              mutating func duplicateRule(_ id: String) {
+                  guard let index = rules.firstIndex(where: { $0.id == id }) else { return }
+                  var copy = rules[index]
+                  copy.id = UUID().uuidString
+                  copy.name = nextName(copy.name, among: rules.map(\.name))
+                  rules.insert(copy, at: index + 1)
+              }
+
+              mutating func duplicateSchedule(_ id: String) {
+                  guard let index = schedules.firstIndex(where: { $0.id == id }) else { return }
+                  var copy = schedules[index]
+                  copy.id = UUID().uuidString
+                  copy.name = nextName(copy.name, among: schedules.map(\.name))
+                  schedules.insert(copy, at: index + 1)
+              }
+
+              /// Vrai si le tunnel doit recevoir une nouvelle configuration. Renommer un profil n'en a pas besoin.
+              func differs(from other: AppSettings) -> Bool {
+                  // Le niveau du journal se change sans redémarrer le tunnel.
+                  var target = other.engine
+                  target.logLevel = logLevel.rawValue
+                  return mode != other.mode || rules != other.rules || applyByDefault != other.applyByDefault || engine != target
+              }
 
               var hasFilters: Bool {
                   !services.isEmpty || !blocked.isEmpty || !blockedIPs.isEmpty || lists.contains(where: \.enabled)
@@ -2791,8 +3271,7 @@ jobs:
                           name: rule.name, iface: rule.interface.rawValue, ssids: rule.interface == .cellular ? [] : rule.ssids,
                           excluded: rule.action == .except ? rule.excluded : [])
                   }
-                  c.logEvents = logEvents
-                  c.logQueries = logQueries
+                  c.logLevel = logLevel.rawValue
                   c.keepDays = keepDays
                   return c
               }
@@ -2843,7 +3322,15 @@ jobs:
                           server.nolog = false
                           settings.servers.append(server)
                       }
-                      settings.revision = 2
+                  }
+                  if revision < 3 {
+                      // Deux interrupteurs sont devenus un niveau.
+                      if saved["logQueries"] as? Bool == true {
+                          settings.logLevel = .detailed
+                      } else if saved["logEvents"] as? Bool == false {
+                          settings.logLevel = .none
+                      }
+                      settings.revision = 3
                   }
                   return settings
               }
@@ -2898,12 +3385,12 @@ jobs:
           extension Server {
               var nativeSettings: NEDNSSettings? {
                   if proto.usesURL {
-                      let settings = NEDNSOverHTTPSSettings(servers: ips)
+                      let settings = NEDNSOverHTTPSSettings(servers: usableIPs)
                       settings.serverURL = URL(string: url)
                       return settings
                   }
                   if proto == .dot {
-                      let settings = NEDNSOverTLSSettings(servers: ips)
+                      let settings = NEDNSOverTLSSettings(servers: usableIPs)
                       settings.serverName = host
                       return settings
                   }
@@ -2911,7 +3398,7 @@ jobs:
               }
           }
           FIN
-      - name: Appli, partie 8
+      - name: Appli, partie 11
         run: |
           cat > App/Store.swift <<'FIN'
           import Foundation
@@ -2951,6 +3438,9 @@ jobs:
               var pausedUntil: Int
               /// Nouvelle version de dnscrypt-proxy, vide si le moteur est à jour.
               var update: String
+              /// Premier serveur utilisable sur le réseau en cours.
+              var first: String
+              var level: Int
 
               var current: ServerState? { servers.first { $0.state == "current" } }
           }
@@ -2974,6 +3464,7 @@ jobs:
 
               var events: [Event] = []
               var queries: [Query] = []
+              var details: [Event] = []
           }
 
           struct EngineStats: Decodable {
@@ -3066,6 +3557,7 @@ jobs:
               var action: String?
               var domain: String?
               var minutes: Int?
+              var level: Int?
           }
 
           private struct TestReply: Decodable {
@@ -3146,8 +3638,8 @@ jobs:
 
               /// Vrai quand un autre serveur que le premier est en service.
               var isRelayed: Bool {
-                  guard settings.mode == .relay, let id = state?.current?.id, let first = settings.activeServers.first else { return false }
-                  return id != first.id
+                  guard settings.mode == .relay, let state, let id = state.current?.id else { return false }
+                  return id != state.first
               }
 
               var isConnecting: Bool {
@@ -3182,7 +3674,7 @@ jobs:
                   if let linkError { return "État du moteur illisible : \(linkError)" }
                   guard let server = servingServer else { return "Lecture de l'état…" }
                   let label = "\(server.name), \(state?.current?.proto ?? server.proto.rawValue)"
-                  if isRelayed, let first = settings.activeServers.first {
+                  if isRelayed, let first = settings.servers.first(where: { $0.id == state?.first }) {
                       return "\(label). \(first.name) ne répond plus"
                   }
                   return label
@@ -3367,14 +3859,27 @@ jobs:
                   nativeActivated = false
               }
 
+              private var needsApply: Bool {
+                  guard let applied else { return true }
+                  return settings.differs(from: applied)
+              }
+
+              /// Pour les raccourcis : applique tout de suite, sans attendre l'écran.
+              func use(_ profile: Profile) async {
+                  settings.switchProfile(to: profile.id)
+                  settings.save()
+                  pending?.cancel()
+                  if isOn, needsApply { await toggle(true) }
+              }
+
               /// Enregistre, puis applique les changements une fois l'utilisateur arrêté de modifier.
               func settingsChanged() {
                   settings.save()
                   pending?.cancel()
-                  guard isOn, settings != applied else { return }
+                  guard isOn, needsApply else { return }
                   pending = Task {
                       try? await Task.sleep(for: .seconds(2))
-                      guard !Task.isCancelled, isOn, settings != applied else { return }
+                      guard !Task.isCancelled, isOn, needsApply else { return }
                       await toggle(true)
                   }
               }
@@ -3398,6 +3903,7 @@ jobs:
                       self.state = state
                       linkError = nil
                       failures = 0
+                      if state.level != settings.logLevel.rawValue { _ = await remote("level", level: settings.logLevel.rawValue) }
                       return
                   }
                   failures += 1
@@ -3414,6 +3920,10 @@ jobs:
 
               func clearLog() async {
                   _ = await remote("clear")
+          FIN
+      - name: Appli, partie 12
+        run: |
+          cat >> App/Store.swift <<'FIN'
                   await refreshLog()
               }
 
@@ -3434,10 +3944,6 @@ jobs:
 
               /// 0 minute met fin à la pause. Rend faux si le moteur n'a pas répondu.
               @discardableResult
-          FIN
-      - name: Appli, partie 9
-        run: |
-          cat >> App/Store.swift <<'FIN'
               func pauseFilters(minutes: Int) async -> Bool {
                   guard let data = await remote("pause", minutes: minutes) else { return false }
                   await refresh()
@@ -3452,10 +3958,11 @@ jobs:
                   await refreshRecent()
               }
 
-              private func remote(_ action: String, domain: String? = nil, minutes: Int? = nil) async -> Data? {
+              private func remote(_ action: String, domain: String? = nil, minutes: Int? = nil, level: Int? = nil) async -> Data? {
                   guard status == .connected, let link else { return nil }
                   return await Self.local(
-                      Command(cmd: "remote", port: link.port, token: link.token, action: action, domain: domain, minutes: minutes))
+                      Command(
+                          cmd: "remote", port: link.port, token: link.token, action: action, domain: domain, minutes: minutes, level: level))
               }
 
               // MARK: Mise à jour du moteur
@@ -3623,6 +4130,12 @@ jobs:
                   var dnssec = false
                   var nolog = false
                   var mobileProto = ""
+                  var ipMode = ""
+                  var network = ""
+                  var timeoutMs = 0
+                  var get = false
+                  var noFallback = false
+                  var tls13 = false
               }
 
               struct Rule: Codable, Equatable {
@@ -3681,8 +4194,7 @@ jobs:
               var blockUnqualified = true
               var blockUndelegated = true
               var rules: [Rule] = []
-              var logQueries = false
-              var logEvents = true
+              var logLevel = 2
               var keepDays = 7
               var port = 0
               var token = ""
@@ -3916,6 +4428,13 @@ jobs:
           	NoLog  bool     `json:"nolog"`
 
           	MobileProto string `json:"mobileProto"` // protocole préféré en réseau mobile, vide = le même
+
+          	IPMode     string `json:"ipMode"`     // v4, v6, v4first, v6first, vide = toutes
+          	Network    string `json:"network"`    // wifi, cellular, vide = tous
+          	TimeoutMs  int    `json:"timeoutMs"`  // 0 = réglage général
+          	Get        bool   `json:"get"`        // DoH en GET au lieu de POST
+          	NoFallback bool   `json:"noFallback"` // DoH3 sans repli en DoH
+          	TLS13      bool   `json:"tls13"`
           }
 
           type floRule struct {
@@ -3973,8 +4492,7 @@ jobs:
           	BlockUnqualified bool          `json:"blockUnqualified"`
           	BlockUndelegated bool          `json:"blockUndelegated"`
           	Rules            []floRule     `json:"rules"`
-          	LogQueries       bool          `json:"logQueries"`
-          	LogEvents        bool          `json:"logEvents"`
+          	LogLevel         int           `json:"logLevel"` // voir floLevel*
           	KeepDays         int           `json:"keepDays"`
           	FallbackSystem   bool          `json:"fallbackSystem"`
           	Port             int           `json:"port"`
@@ -3994,6 +4512,7 @@ jobs:
           	alt       floServer   // le même serveur avec son protocole en réseau mobile
           	cell      floUpstream
           	onCell    atomic.Bool
+          	skip      bool // réservé à un autre réseau, protégé par floEngine.mu
           	note      func(proto string, start time.Time, err error)
           	pick      *ServerInfo // présenté à dnscrypt-proxy pendant le traitement
           	prepMu    sync.Mutex
@@ -4053,6 +4572,8 @@ jobs:
           	cached      int64
           	blocked     int64
           	events      []floEvent
+          	details     []floEvent // niveau débogage, en mémoire seulement
+          	level       atomic.Int32
           	queries     []floQuery
           	samples     []floSample
           	lists       atomic.Pointer[[]floHashList]
@@ -4066,6 +4587,15 @@ jobs:
           	stop        chan struct{}
           }
 
+          // Niveaux du journal, chacun ajoute au précédent.
+          const (
+          	floLevelNone     = iota
+          	floLevelMajor    // pannes, relais, retours, erreurs
+          	floLevelNormal   // réseau, protocole, filtres, mises à jour, requêtes bloquées ou échouées
+          	floLevelDetailed // toutes les requêtes
+          	floLevelDebug    // chaque essai et chaque contrôle
+          )
+
           var flo atomic.Pointer[floEngine]
 
           var (
@@ -4075,7 +4605,8 @@ jobs:
           )
 
           const (
-          	floMaxQueries = 500
+          	floMaxQueries = 1000
+          	floMaxDetails = 500
           	floMaxEvents  = 400
           	floSampleStep = 20
           	floSampleKeep = 1800
@@ -4184,10 +4715,18 @@ jobs:
           		}
           	}
           	doh := &floDoH{server: s, h3: s.Proto == "DoH3", note: note}
-          	if doh.h3 {
+          	if doh.h3 && !s.NoFallback {
           		doh.tcp = &floDoH{server: s, note: note}
           	}
           	return doh, nil
+          }
+
+          // limit rend le délai propre au serveur, ou le délai général.
+          func (st *floState) limit(general time.Duration) time.Duration {
+          	if st.TimeoutMs > 0 {
+          		return max(500*time.Millisecond, time.Duration(st.TimeoutMs)*time.Millisecond)
+          	}
+          	return general
           }
 
           // up rend la connexion à utiliser sur le réseau en cours, nil pour DNSCrypt et ODoH.
@@ -4234,6 +4773,7 @@ jobs:
           	defer proxy.serversInfo.RUnlock()
           	for _, info := range proxy.serversInfo.inner {
           		if info.Name == st.ID {
+          			info.Timeout = st.limit(info.Timeout)
           			st.info, st.fetchedAt = info, time.Now()
           			return info, nil
           		}
@@ -4298,6 +4838,7 @@ jobs:
           	for _, s := range cfg.Services {
           		e.services = append(e.services, floServiceList(s))
           	}
+          	e.level.Store(int32(e.loadLevel()))
           	e.loadLift()
           	e.loadUpdate()
           	for _, s := range cfg.Servers {
@@ -4445,10 +4986,15 @@ jobs:
           // ask interroge un serveur. Sans réponse à mi-délai, le serveur est contrôlé sur une connexion neuve ; s'il est vivant,
           // l'ancienne connexion était morte et la question repart aussitôt.
           func (e *floEngine) ask(i int, st *floState, ps *PluginsState, query []byte, start time.Time) ([]byte, error) {
+          FIN
+      - name: Moteur, partie 2
+        run: |
+          cat >> Engine/flo_engine.go <<'FIN'
+          	timeout := st.limit(e.timeout)
           	if st.up() == nil {
-          		suspicion := time.AfterFunc(e.timeout/2, func() { e.check(i, start) })
+          		suspicion := time.AfterFunc(timeout/2, func() { e.check(i, start) })
           		defer suspicion.Stop()
-          		return st.exchange(e.proxy, ps, query, e.timeout)
+          		return st.exchange(e.proxy, ps, query, timeout)
           	}
           	type result struct {
           		response []byte
@@ -4456,11 +5002,11 @@ jobs:
           	}
           	results := make(chan result, 2)
           	send := func() {
-          		response, err := st.exchange(e.proxy, ps, query, e.timeout)
+          		response, err := st.exchange(e.proxy, ps, query, timeout)
           		results <- result{response, err}
           	}
           	go send()
-          	suspicion := time.NewTimer(e.timeout / 2)
+          	suspicion := time.NewTimer(timeout / 2)
           	defer suspicion.Stop()
           	select {
           	case r := <-results:
@@ -4494,16 +5040,16 @@ jobs:
           }
 
           // check dit si le serveur en service répond encore, sur une connexion neuve. S'il est muet alors qu'un autre
-          FIN
-      - name: Moteur, partie 2
-        run: |
-          cat >> Engine/flo_engine.go <<'FIN'
           // répond, cet autre prend le relais. Si personne ne répond, c'est le réseau : rien ne bascule.
           func (e *floEngine) check(i int, since time.Time) bool {
           	e.checkMu.Lock()
           	defer e.checkMu.Unlock()
           	e.mu.Lock()
           	replaced := i != e.current || !e.online
+          	skip := make([]bool, len(e.servers))
+          	for j, st := range e.servers {
+          		skip[j] = st.skip
+          	}
           	e.mu.Unlock()
           	if replaced {
           		return false
@@ -4511,8 +5057,10 @@ jobs:
           	if e.checkedAt.After(since) {
           		return e.alive
           	}
+          	e.detail("Contrôle de "+e.servers[i].Name, "Pas de réponse à mi-délai, connexions rouvertes")
           	e.rebuild(time.Second)
-          	wait := max(time.Second, e.timeout*2/3) // ouvrir une connexion demande trois allers-retours, lents en 4G faible
+          	limit := e.servers[i].limit(e.timeout)
+          	wait := max(time.Second, limit*2/3) // ouvrir une connexion demande trois allers-retours, lents en 4G faible
           	var err error
           	for range max(1, e.cfg.Tries) - 1 {
           		if _, err = floProbe(e.proxy, e.servers[i], wait); err == nil {
@@ -4523,21 +5071,60 @@ jobs:
           	if err != nil || e.cfg.Tries < 2 {
           		var wg sync.WaitGroup
           		for j, st := range e.servers {
-          			wg.Go(func() { _, errs[j] = floProbe(e.proxy, st, wait) })
+          			if skip[j] {
+          				errs[j] = errFloSkipped
+          				continue
+          			}
+          			wg.Go(func() { _, errs[j] = floProbe(e.proxy, st, max(wait, st.limit(e.timeout)*2/3)) })
           		}
           		wg.Wait()
           		err = errs[i]
           		if err != nil && slices.Contains(errs, nil) {
           			// Le réseau marche : dernière chance avant de basculer.
-          			_, err = floProbe(e.proxy, e.servers[i], max(time.Second, e.timeout/2))
+          			_, err = floProbe(e.proxy, e.servers[i], max(time.Second, limit/2))
           			errs[i] = err
           		}
           	}
           	e.checkedAt, e.alive = time.Now(), err == nil
+          	if err == nil {
+          		e.detail(e.servers[i].Name+" est vivant", "La requête était lente ou la connexion morte")
+          	} else {
+          		e.detail(e.servers[i].Name+" est muet", floReason(err))
+          	}
           	if err != nil {
           		e.failed(i, errs)
           	}
           	return e.alive
+          }
+
+          var errFloSkipped = errors.New("réservé à un autre réseau")
+
+          // firstLocked rend le premier serveur utilisable sur ce réseau.
+          func (e *floEngine) firstLocked() int {
+          	return max(0, slices.IndexFunc(e.servers, func(st *floState) bool { return !st.skip }))
+          }
+
+          // placeLocked applique les réseaux choisis pour chaque serveur. Si aucun ne convient, tous restent utilisables.
+          func (e *floEngine) placeLocked(iface string) {
+          	fits := func(st *floState) bool {
+          		return st.Network == "" || iface != "wifi" && iface != "cellular" || st.Network == iface
+          	}
+          	none := !slices.ContainsFunc(e.servers, fits)
+          	best := -1
+          	for i, st := range e.servers {
+          		st.skip = !none && !fits(st)
+          		if st.skip {
+          			st.down, st.okProbes = false, 0
+          		} else if best < 0 && !st.down {
+          			best = i
+          		}
+          	}
+          	if best < 0 {
+          		best = e.firstLocked()
+          	}
+          	if best != e.current && (e.servers[e.current].skip || e.cfg.ReturnToFirst && best < e.current) {
+          		e.current, e.announce, e.incident, e.alerted = best, false, time.Time{}, false
+          	}
           }
 
           func (e *floEngine) success(i int, elapsed time.Duration) {
@@ -4580,10 +5167,10 @@ jobs:
           	}
           	next := slices.Index(errs, nil)
           	for j, st := range e.servers {
-          		st.down, st.okProbes = next >= 0 && errs[j] != nil, 0
+          		st.down, st.okProbes = next >= 0 && errs[j] != nil && !st.skip, 0
           	}
           	if next < 0 {
-          		e.current, e.announce, e.allDownAt = 0, false, time.Now()
+          		e.current, e.announce, e.allDownAt = e.firstLocked(), false, time.Now()
           		if !e.allDown {
           			e.allDown, e.incident, e.alerted = true, time.Now(), false
           			e.eventLocked("Panne", "Aucun serveur ne répond", floReason(errs[i]))
@@ -4591,11 +5178,11 @@ jobs:
           		return
           	}
           	detail := floReason(errs[i])
-          	if e.servers[i].proto() == "DoH3" {
+          	if e.servers[i].proto() == "DoH3" && !e.servers[i].NoFallback {
           		detail += ", en DoH3 et en DoH"
           	}
           	e.eventLocked("Panne", e.servers[i].Name+" ne répond plus", detail)
-          	if e.current == 0 || e.allDown {
+          	if e.current == e.firstLocked() || e.allDown {
           		e.incident, e.alerted = time.Now(), false
           	}
           	e.current, e.announce = next, true
@@ -4660,7 +5247,7 @@ jobs:
           		idle := !e.online || time.Since(e.lastQuery) > 2*time.Minute
           		var targets []int
           		for i, st := range e.servers {
-          			if st.down && !idle {
+          			if st.down && !st.skip && !idle {
           				targets = append(targets, i)
           			}
           		}
@@ -4682,14 +5269,14 @@ jobs:
           }
 
           func (e *floEngine) probe(st *floState) (time.Duration, error) {
-          	return floProbe(e.proxy, st, e.timeout)
+          	return floProbe(e.proxy, st, st.limit(e.timeout))
           }
 
           func (e *floEngine) probed(i int, err error) {
           	e.mu.Lock()
           	defer e.mu.Unlock()
           	st := e.servers[i]
-          	if !st.down {
+          	if !st.down || st.skip {
           		return
           	}
           	if err != nil {
@@ -4703,7 +5290,7 @@ jobs:
           	st.down = false
           	if e.cfg.ReturnToFirst && i < e.current {
           		e.current, e.announce = i, false
-          		if i == 0 {
+          		if i == e.firstLocked() {
           			e.incident, e.alerted = time.Time{}, false
           		}
           		e.eventLocked("Rétabli", "Retour sur "+st.Name, "3 tests réussis de suite")
@@ -4756,6 +5343,7 @@ jobs:
           		for _, st := range e.servers {
           			st.onCell.Store(iface == "cellular")
           		}
+          		e.placeLocked(iface)
           	}
           	e.allDownAt = time.Time{} // nouveau réseau : on réessaie tout de suite
           	e.rule, e.excluded = "", nil
@@ -4786,6 +5374,7 @@ jobs:
           	}
           	reopen := e.cfg.Reopen && e.online && previous != "" && (changed || moved)
           	e.mu.Unlock()
+          	e.detail("Signal réseau : "+iface, fmt.Sprintf("changement %t, nouvelle route ou réveil %t, connexions rouvertes %t", changed, moved, reopen))
           	if reopen {
           		for _, st := range e.servers {
           			if !changed {
@@ -4815,13 +5404,59 @@ jobs:
           }
 
           func (e *floEngine) eventLocked(kind, title, detail string) {
-          	if !e.cfg.LogEvents {
+          	major := slices.Contains([]string{"Panne", "Relais", "Rétabli", "Erreur"}, kind)
+          	if level := e.level.Load(); level < floLevelMajor || level < floLevelNormal && !major {
           		return
           	}
           	e.events = append(e.events, floEvent{T: time.Now().Unix(), Kind: kind, Title: title, Detail: detail})
           	e.trimEvents()
           	events := append([]floEvent(nil), e.events...)
           	go e.writeEvents(events)
+          }
+
+          // detail garde une étape interne, au niveau débogage. Aucun nom de site n'y figure.
+          func (e *floEngine) detail(title, text string) {
+          	if e.level.Load() < floLevelDebug {
+          		return
+          	}
+          	e.mu.Lock()
+          	defer e.mu.Unlock()
+          	e.details = append(e.details, floEvent{T: time.Now().Unix(), Kind: "Détail", Title: title, Detail: text})
+          	if len(e.details) > floMaxDetails {
+          		e.details = slices.Clone(e.details[len(e.details)-floMaxDetails:])
+          	}
+          }
+
+          // Le niveau se change sans redémarrer le tunnel. Il est retenu tant que la configuration ne change pas.
+          type floSavedLevel struct {
+          	Base  int `json:"base"`
+          	Level int `json:"level"`
+          }
+
+          func (e *floEngine) levelPath() string { return filepath.Join(e.cfg.Dir, "level.json") }
+
+          func (e *floEngine) loadLevel() int {
+          	var saved floSavedLevel
+          	if raw, err := os.ReadFile(e.levelPath()); err == nil && json.Unmarshal(raw, &saved) == nil && saved.Base == e.cfg.LogLevel {
+          		return saved.Level
+          	}
+          	return e.cfg.LogLevel
+          }
+
+          func (e *floEngine) setLevel(level int) {
+          	level = min(max(level, floLevelNone), floLevelDebug)
+          	e.level.Store(int32(level))
+          	if raw, err := json.Marshal(floSavedLevel{e.cfg.LogLevel, level}); err == nil {
+          		_ = os.WriteFile(e.levelPath(), raw, 0o600)
+          	}
+          	e.mu.Lock()
+          	defer e.mu.Unlock()
+          	if level < floLevelDebug {
+          		e.details = nil
+          	}
+          	if level < floLevelNormal {
+          		e.queries = nil
+          	}
           }
 
           func (e *floEngine) trimEvents() {
@@ -4850,7 +5485,7 @@ jobs:
 
           func (e *floEngine) loadEvents() {
           	raw, err := os.ReadFile(filepath.Join(e.cfg.Dir, "events.json"))
-          	if err != nil || !e.cfg.LogEvents {
+          	if err != nil || e.level.Load() == floLevelNone {
           		return
           	}
           	var events []floEvent
@@ -4862,7 +5497,7 @@ jobs:
 
           type floServerState struct {
           	ID    string `json:"id"`
-          	State string `json:"state"` // current, ready, down
+          	State string `json:"state"` // current, ready, down, off
           	Ms    int64  `json:"ms"`
           	Proto string `json:"proto"` // protocole réellement utilisé
           }
@@ -4873,7 +5508,9 @@ jobs:
           	servers := make([]floServerState, len(e.servers))
           	for i, st := range e.servers {
           		s := "ready"
-          		if st.down {
+          		if st.skip {
+          			s = "off"
+          		} else if st.down {
           			s = "down"
           		} else if i == e.current {
           			s = "current"
@@ -4908,6 +5545,7 @@ jobs:
           		"total": e.total, "cached": e.cached, "blocked": e.blocked, "started": e.started.Unix(),
           		"iface": e.iface, "ssid": e.ssid, "rule": e.rule, "allDown": e.allDown, "last": last,
           		"filterEntries": entries, "engine": AppVersion, "pausedUntil": e.lift.Until, "update": latest,
+          		"first": e.servers[e.firstLocked()].ID, "level": e.level.Load(),
           	}
           }
 
@@ -4924,6 +5562,7 @@ jobs:
           		Token   string    `json:"token"`
           		Action  string    `json:"action"`
           		Domain  string    `json:"domain"`
+          		Level   int       `json:"level"`
           		Minutes int       `json:"minutes"`
           		Config  floConfig `json:"config"`
           	}
@@ -4945,13 +5584,17 @@ jobs:
           		}
           		return reply(map[string]any{"ms": ms})
           	case "remote":
-          		out, err := floRemote(cmd.Port, floRequest{cmd.Token, cmd.Action, cmd.Domain, cmd.Minutes})
+          		out, err := floRemote(cmd.Port, floRequest{cmd.Token, cmd.Action, cmd.Domain, cmd.Minutes, cmd.Level})
           		if err != nil {
           			return reply(map[string]any{"error": err.Error()})
           		}
           		return out
           	case "latest": // demandé depuis l'appli
           		latest, err := floLatest()
+          FIN
+      - name: Moteur, partie 3
+        run: |
+          cat >> Engine/flo_engine.go <<'FIN'
           		if err != nil {
           			return reply(map[string]any{"error": floReason(err)})
           		}
@@ -4975,10 +5618,11 @@ jobs:
           	case "log":
           		e.mu.Lock()
           		defer e.mu.Unlock()
-          		return reply(map[string]any{"events": append([]floEvent{}, e.events...), "queries": append([]floQuery{}, e.queries...)})
+          		return reply(map[string]any{"events": append([]floEvent{}, e.events...), "queries": append([]floQuery{}, e.queries...),
+          			"details": append([]floEvent{}, e.details...)})
           	case "clear":
           		e.mu.Lock()
-          		e.events, e.queries, e.recent = nil, nil, nil
+          		e.events, e.queries, e.recent, e.details = nil, nil, nil, nil
           		e.mu.Unlock()
           		e.saveEvents()
           		return reply(map[string]bool{"ok": true})
@@ -4993,6 +5637,9 @@ jobs:
           		return reply(map[string]any{"recent": append([]floRecent{}, e.recentLocked()...)})
           	case "pause":
           		e.pause(cmd.Minutes)
+          		return reply(map[string]bool{"ok": true})
+          	case "level":
+          		e.setLevel(cmd.Level)
           		return reply(map[string]bool{"ok": true})
           	case "allow":
           		e.allow(cmd.Domain, cmd.Minutes)
@@ -5056,8 +5703,6 @@ jobs:
           	return e.proxy.processIncomingQuery("local_doh", e.proxy.xTransport.mainProto, query, &addr, nil, time.Now(), false)
           }
           FIN
-      - name: Moteur, partie 3
-        run: |
           cat > Engine/flo_upstream.go <<'FIN'
           package main
 
@@ -5068,6 +5713,7 @@ jobs:
           	"context"
           	"crypto/tls"
           	"crypto/x509"
+          	"encoding/base64"
           	"encoding/binary"
           	"errors"
           	"fmt"
@@ -5089,6 +5735,15 @@ jobs:
 
           var floSessions = tls.NewLRUClientSessionCache(16)
 
+          // tls ajoute les choix propres au serveur.
+          func (s *floServer) tls(host string, protos ...string) *tls.Config {
+          	config := floTLS(host, protos...)
+          	if s.TLS13 {
+          		config.MinVersion = tls.VersionTLS13
+          	}
+          	return config
+          }
+
           func floTLS(host string, protos ...string) *tls.Config {
           	return &tls.Config{ServerName: host, NextProtos: protos, MinVersion: tls.VersionTLS12, RootCAs: floRootCAs, ClientSessionCache: floSessions}
           }
@@ -5100,7 +5755,7 @@ jobs:
           	return fallback
           }
 
-          // addresses rend les adresses du serveur, sans DNS si elles sont fournies.
+          // addresses rend les adresses du serveur, sans DNS si elles sont fournies, selon son choix IPv4 ou IPv6.
           func (s *floServer) addresses(ctx context.Context, host string, port int) ([]string, error) {
           	ips := s.IPs
           	if len(ips) == 0 {
@@ -5110,13 +5765,34 @@ jobs:
           		}
           		ips = found
           	}
-          	out := make([]string, 0, len(ips))
+          	var v4, v6, out []string
           	for _, ip := range ips {
-          		if parsed := ParseIP(ip); parsed != nil {
-          			out = append(out, net.JoinHostPort(parsed.String(), strconv.Itoa(port)))
+          		parsed := ParseIP(ip)
+          		if parsed == nil {
+          			continue
+          		}
+          		addr := net.JoinHostPort(parsed.String(), strconv.Itoa(port))
+          		out = append(out, addr)
+          		if parsed.To4() != nil {
+          			v4 = append(v4, addr)
+          		} else {
+          			v6 = append(v6, addr)
           		}
           	}
+          	switch s.IPMode {
+          	case "v4":
+          		out = v4
+          	case "v6":
+          		out = v6
+          	case "v4first":
+          		out = append(v4, v6...)
+          	case "v6first":
+          		out = append(v6, v4...)
+          	}
           	if len(out) == 0 {
+          		if family := map[string]string{"v4": "IPv4", "v6": "IPv6"}[s.IPMode]; family != "" {
+          			return nil, errors.New("aucune adresse " + family + " pour " + host)
+          		}
           		return nil, errors.New("aucune adresse pour " + host)
           	}
           	return out, nil
@@ -5223,7 +5899,7 @@ jobs:
           	if err != nil {
           		return nil, err
           	}
-          	dialer := tls.Dialer{Config: floTLS(d.server.Host, "dot")}
+          	dialer := tls.Dialer{Config: d.server.tls(d.server.Host, "dot")}
           	return floDial(ctx, addrs, func(ctx context.Context, addr string) (*tls.Conn, error) {
           		conn, err := dialer.DialContext(ctx, "tcp", addr)
           		if err != nil {
@@ -5288,7 +5964,7 @@ jobs:
           		return nil, false, err
           	}
           	d.conn, err = floDial(ctx, addrs, func(ctx context.Context, addr string) (*quic.Conn, error) {
-          		return quic.DialAddr(ctx, addr, floTLS(d.server.Host, "doq"), floQUIC())
+          		return quic.DialAddr(ctx, addr, d.server.tls(d.server.Host, "doq"), floQUIC())
           	}, func(c *quic.Conn) { _ = c.CloseWithError(0, "") })
           	if err != nil {
           		d.conn = nil
@@ -5388,7 +6064,7 @@ jobs:
           	}
           	if d.h3 {
           		d.transport = &http3.Transport{
-          			TLSClientConfig: floTLS(""),
+          			TLSClientConfig: d.server.tls(""),
           			QUICConfig:      floQUIC(),
           			Dial: func(ctx context.Context, addr string, tlsConf *tls.Config, conf *quic.Config) (*quic.Conn, error) {
           				addrs, err := resolve(ctx, addr)
@@ -5413,7 +6089,7 @@ jobs:
           				return dialer.DialContext(ctx, network, addr)
           			}, func(c net.Conn) { c.Close() })
           		},
-          		TLSClientConfig:    floTLS(""),
+          		TLSClientConfig:    d.server.tls(""),
           		ForceAttemptHTTP2:  true,
           		DisableCompression: true,
           		IdleConnTimeout:    30 * time.Second,
@@ -5612,7 +6288,14 @@ jobs:
           	if port := d.server.Port; port > 0 && port != 443 && req.URL.Port() == "" {
           		req.URL.Host = net.JoinHostPort(req.URL.Hostname(), strconv.Itoa(port))
           	}
-          	req.Header.Set("Content-Type", "application/dns-message")
+          	if d.server.Get {
+          		values := req.URL.Query()
+          		values.Set("dns", base64.RawURLEncoding.EncodeToString(query))
+          		req.Method, req.URL.RawQuery = http.MethodGet, values.Encode()
+          		req.Body, req.GetBody, req.ContentLength = nil, nil, 0
+          	} else {
+          		req.Header.Set("Content-Type", "application/dns-message")
+          	}
           	req.Header.Set("Accept", "application/dns-message")
           	resp, err := d.get().RoundTrip(req)
           	if err != nil {
@@ -6121,7 +6804,8 @@ jobs:
           		e.addRecentLocked(q.Name, q.Source)
           	}
           	e.stats.count(q.Status, q.Name, e.cfg.BlockStats)
-          	if !e.cfg.LogQueries {
+          	level := e.level.Load()
+          	if level < floLevelNormal || level < floLevelDetailed && q.Status != "blocked" && q.Status != "error" {
           		return nil
           	}
           	if len(msg.Question) > 0 {
@@ -6233,10 +6917,10 @@ jobs:
           		}
           		s.Proto, s.Name = "DoH", host
           		u := url.URL{Scheme: "https", Host: host, Path: stamp.Path}
-          		if port != 0 && port != 443 {
-          			u.Host = net.JoinHostPort(host, strconv.Itoa(port))
           FIN
           cat >> Engine/flo_filter.go <<'FIN'
+          		if port != 0 && port != 443 {
+          			u.Host = net.JoinHostPort(host, strconv.Itoa(port))
           			s.Port = port
           		}
           		s.URL = u.String()
@@ -6263,6 +6947,7 @@ jobs:
           	"os"
           	"path/filepath"
           	"slices"
+          	"strconv"
           	"strings"
           	"sync"
           	"sync/atomic"
@@ -6472,6 +7157,11 @@ jobs:
           		return
           	}
           	e.stats.note(server, proto, iface, start, err)
+          	if err == nil {
+          		e.detail(proto+" : réponse en "+strconv.FormatInt(time.Since(start).Milliseconds(), 10)+" ms", server)
+          	} else {
+          		e.detail(proto+" : échec après "+strconv.FormatInt(time.Since(start).Milliseconds(), 10)+" ms", server+", "+floReason(err))
+          	}
           }
 
           // --- Blocages récents, gardés en mémoire seulement
@@ -6589,8 +7279,8 @@ jobs:
           	case !e.online || e.incident.IsZero() || e.alerted:
           	case e.allDown && time.Since(e.incident) >= floDownAlert:
           		title, body = "Aucun serveur DNS ne répond", "FloDNS continue d'essayer. Internet peut sembler coupé."
-          	case !e.allDown && e.current > 0 && time.Since(e.incident) >= floRelayAlert:
-          		title, body = e.servers[0].Name+" ne répond plus", e.servers[e.current].Name+" assure le relais."
+          	case !e.allDown && e.current != e.firstLocked() && time.Since(e.incident) >= floRelayAlert:
+          		title, body = e.servers[e.firstLocked()].Name+" ne répond plus", e.servers[e.current].Name+" assure le relais."
           	}
           	if title != "" {
           		e.alerted = true
@@ -6855,6 +7545,8 @@ jobs:
           	}()
           }
           FIN
+      - name: Moteur, partie 6
+        run: |
           cat > Engine/flo_link.go <<'FIN'
           package main
 
@@ -6879,6 +7571,7 @@ jobs:
           	Action  string `json:"action"`
           	Domain  string `json:"domain"`
           	Minutes int    `json:"minutes"`
+          	Level   int    `json:"level"`
           }
 
           func floWriteFrame(w io.Writer, data []byte) error {
@@ -6946,8 +7639,8 @@ jobs:
           		return
           	}
           	switch request.Action {
-          	case "state", "log", "clear", "stats", "clearStats", "recent", "pause", "allow":
-          		command, err := json.Marshal(map[string]any{"cmd": request.Action, "domain": request.Domain, "minutes": request.Minutes})
+          	case "state", "log", "clear", "stats", "clearStats", "recent", "pause", "allow", "level":
+          		command, err := json.Marshal(map[string]any{"cmd": request.Action, "domain": request.Domain, "minutes": request.Minutes, "level": request.Level})
           		if err == nil {
           			_ = floWriteFrame(conn, floCommand(command))
           		}
@@ -6972,8 +7665,6 @@ jobs:
           	return floReadFrame(conn, floMaxFrame)
           }
           FIN
-      - name: Moteur, partie 6
-        run: |
           cat > Engine/flo_export.go <<'FIN'
           package main
 
