@@ -22,7 +22,7 @@ jobs:
           settings:
             base:
               SWIFT_VERSION: "5.0"
-              MARKETING_VERSION: "0.5.0"
+              MARKETING_VERSION: "0.6.0"
               CURRENT_PROJECT_VERSION: "1"
               TARGETED_DEVICE_FAMILY: "1"
               SWIFT_OBJC_BRIDGING_HEADER: Engine/Bridge.h
@@ -113,6 +113,15 @@ jobs:
                       Tab("Journal", systemImage: "list.bullet") { Locked { JournalView() } }
                   }
                   .tabBarMinimizeBehavior(.onScrollDown)
+                  .overlay {
+                      // iOS photographie l'écran pour le sélecteur d'applis.
+                      if store.settings.hideScreen, phase != .active {
+                          ZStack {
+                              Backdrop()
+                              Image(systemName: "lock.shield.fill").font(.system(size: 64)).foregroundStyle(Color.flo)
+                          }
+                      }
+                  }
                   .onChange(of: store.settings) { store.settingsChanged() }
                   .onChange(of: phase) {
                       if phase == .background { store.relock() }
@@ -232,6 +241,20 @@ jobs:
               }
           }
 
+          struct WipeIntent: AppIntent {
+              static let title: LocalizedStringResource = "Effacer les traces"
+              static let description = IntentDescription("Efface le journal, l'historique des bascules et les statistiques.")
+
+              @MainActor
+              func perform() async throws -> some IntentResult & ProvidesDialog {
+                  let store = Store.shared
+                  await store.ready()
+                  guard store.isConnected else { throw Problem(message: "FloDNS n'est pas actif en ce moment.") }
+                  await store.wipe()
+                  return .result(dialog: "Les traces sont effacées.")
+              }
+          }
+
           struct ProfileNames: DynamicOptionsProvider {
               func results() async throws -> [String] {
                   await MainActor.run { Store.shared.settings.profiles.map(\.name) }
@@ -273,6 +296,9 @@ jobs:
                       intent: ResumeIntent(), phrases: ["Réactiver les filtres \(.applicationName)"],
                       shortTitle: "Réactiver les filtres", systemImageName: "play.circle")
                   AppShortcut(
+                      intent: WipeIntent(), phrases: ["Effacer les traces de \(.applicationName)"],
+                      shortTitle: "Effacer les traces", systemImageName: "eraser")
+                  AppShortcut(
                       intent: StatusIntent(), phrases: ["État de \(.applicationName)"],
                       shortTitle: "État", systemImageName: "waveform.path.ecg")
               }
@@ -281,27 +307,86 @@ jobs:
           cat > App/Services.swift <<'FIN'
           import SwiftUI
 
-          /// Services à bloquer en un geste. Domaines vérifiés avec la liste publique HostlistsRegistry d'AdGuard, décembre 2026.
+          /// Services à bloquer en un geste. Domaines : listes publiques HostlistsRegistry (AdGuard) et v2fly, décembre 2026.
           struct Service: Identifiable {
               let id: String
               let name: String
               let symbol: String
               let domains: [String]
+              /// Vrai si les adresses de ces noms peuvent être bloquées aussi, sans gêner d'autres sites.
+              var learn = false
+              /// Réseaux qui n'appartiennent qu'à ce service.
+              var nets: [String] = []
+              var seeds: [String] = []
+
+              /// Réseaux annoncés par chaque entreprise (liste publique ipverse, décembre 2026).
+              private static let byteDance = [
+                  "71.18.0.0/16", "101.45.0.0/16", "103.136.220.0/23", "103.136.223.0/24", "130.44.212.0/24", "130.44.214.0/23",
+                  "139.177.225.0/24", "139.177.227.0/24", "139.177.233.0/24", "139.177.235.0/24", "139.177.238.0/24", "139.177.240.0/21",
+                  "139.177.248.0/24", "147.160.176.0/24", "147.160.182.0/24", "147.160.184.0/24", "147.160.190.0/24", "199.103.24.0/23",
+                  "202.52.240.0/21", "2605:340::/32", "2404:9dc0::/32",
+              ]
+              static let meta = [
+                  "31.13.24.0/21", "31.13.64.0/18", "45.64.40.0/22", "57.141.0.0/24", "57.141.2.0/23", "57.141.4.0/23", "57.141.6.0/24",
+                  "57.141.8.0/24", "57.141.10.0/24", "57.141.12.0/23", "57.141.14.0/24", "57.141.16.0/22", "57.141.20.0/24",
+                  "57.141.22.0/24", "57.141.24.0/24", "57.144.0.0/14", "66.220.144.0/20", "69.63.176.0/20", "69.171.224.0/19",
+                  "74.119.76.0/22", "102.132.96.0/20", "103.4.96.0/22", "129.134.0.0/17", "157.240.0.0/17", "157.240.192.0/18",
+                  "163.70.128.0/17", "163.77.132.0/23", "163.77.136.0/23", "163.77.160.0/20", "173.252.64.0/18", "179.60.192.0/22",
+                  "185.60.216.0/22", "185.89.216.0/22", "204.15.20.0/22", "2620:0:1c00::/40", "2a03:2880::/32",
+              ]
+              private static let xCorp = [
+                  "64.63.0.0/18", "103.252.112.0/22", "104.244.42.0/24", "104.244.44.0/22", "188.64.224.0/21", "192.133.76.0/22",
+                  "199.16.156.0/22", "199.59.148.0/22", "199.96.56.0/23", "202.160.128.0/22", "2400:6680:f000::/36", "2606:1f80:f000::/36",
+                  "2a04:9d40:f000::/36",
+              ]
+              private static let netflix = [
+                  "23.246.0.0/18", "37.77.184.0/21", "45.57.0.0/17", "64.120.128.0/17", "66.197.128.0/17", "69.53.224.0/19",
+                  "108.175.32.0/20", "185.2.220.0/22", "185.9.188.0/22", "192.173.64.0/18", "198.38.96.0/19", "198.45.48.0/20",
+                  "207.45.72.0/22", "208.75.76.0/22", "2607:fb10::/32", "2620:10c:7000::/44", "2a00:86c0::/32", "2a03:5640:1000::/36",
+                  "2a03:5640:2000::/35", "2a03:5640:4000::/34", "2a03:5640:8000::/33",
+              ]
+              private static let robloxCorp = [
+                  "103.140.28.0/23", "128.116.0.0/17", "141.193.3.0/24", "205.201.62.0/24", "2620:2b:e000::/48", "2620:135:6000::/40",
+              ]
+              private static let whatsApp = [
+                  "g.whatsapp.net", "mmg.whatsapp.net", "web.whatsapp.com", "static.whatsapp.net", "pps.whatsapp.net", "v.whatsapp.net",
+              ]
+
+              var usesMeta: Bool { ["instagram", "facebook"].contains(id) }
+
+              func engine(strictMeta: Bool) -> EngineConfig.Service {
+                  let strict = strictMeta && usesMeta
+                  return EngineConfig.Service(
+                      name: "Service : \(name)", domains: domains, learn: learn, nets: strict ? Self.meta : nets, seeds: seeds,
+                      spare: strict ? Self.whatsApp : [])
+              }
 
               static let all: [Service] = [
                   Service(id: "tiktok", name: "TikTok", symbol: "music.note", domains: [
                       "tiktok.com", "tiktokv.com", "tiktokv.eu", "tiktokcdn.com", "tiktokcdn-eu.com", "tiktokcdn-us.com", "tiktokrow-cdn.com",
-                      "ttlivecdn.com", "byteoversea.com", "ibyteimg.com", "ttwstatic.com", "musical.ly", "muscdn.com"]),
+                      "ttlivecdn.com", "byteoversea.com", "ibyteimg.com", "ttwstatic.com", "musical.ly", "muscdn.com", "ibytedtos.com",
+                      "bytedapm.com", "isnssdk.com", "sgsnssdk.com", "bytefcdn-oversea.com", "tik-tokapi.com", "tiktok-minis.com",
+                      "tiktok-row.net", "tiktokd.net", "tiktokd.org", "tiktokeu-cdn.com", "tiktokglobalshopv.com", "tiktokshop.com",
+                      "tiktokstaticb.com", "tiktokv.us", "tiktokvapp.com", "tiktokw.eu", "tiktokw.us", "ttcdn-us.com", "ttoverseaus.net",
+                      "tiktokcdn.com.akamaized.net", "tiktokcdn.com.edgesuite.net", "tiktokv.com.edgekey.net", "tiktokv.com.edgesuite.net",
+                      "p16-tiktok*.akamaized.net", "bytedance.map.fastly.net"],
+                      learn: true, nets: byteDance,
+                      seeds: ["www.tiktok.com", "vm.tiktok.com", "v16-webapp-prime.tiktok.com", "p16-sign-sg.tiktokcdn.com"]),
                   Service(id: "instagram", name: "Instagram", symbol: "camera.fill", domains: [
-                      "instagram.com", "cdninstagram.com", "ig.me", "igcdn.com", "igsonar.com"]),
+                      "instagram.com", "cdninstagram.com", "ig.me", "igcdn.com", "igsonar.com", "igtv.com", "instagram.*.fbcdn.net"],
+                      learn: true,
+                      seeds: [
+                          "www.instagram.com", "i.instagram.com", "graph.instagram.com", "gateway.instagram.com", "edge-chat.instagram.com",
+                          "static.cdninstagram.com", "scontent.cdninstagram.com"]),
                   Service(id: "facebook", name: "Facebook et Messenger", symbol: "person.2.fill", domains: [
-                      "facebook.com", "facebook.net", "fbcdn.net", "fbsbx.com", "fb.com", "fb.me", "messenger.com", "m.me"]),
+                      "facebook.com", "facebook.net", "fbcdn.net", "fbsbx.com", "fb.com", "fb.me", "messenger.com", "m.me"],
+                      learn: true, seeds: ["www.facebook.com", "graph.facebook.com", "static.xx.fbcdn.net", "scontent.xx.fbcdn.net", "www.messenger.com"]),
                   Service(id: "youtube", name: "YouTube", symbol: "play.rectangle.fill", domains: [
                       "youtube.com", "youtube.fr", "youtu.be", "googlevideo.com", "ytimg.com", "youtube-nocookie.com", "youtubekids.com",
                       "youtubei.googleapis.com", "youtube.googleapis.com", "youtube-ui.l.google.com", "wide-youtube.l.google.com"]),
                   Service(id: "snapchat", name: "Snapchat", symbol: "message.fill", domains: [
                       "snapchat.com", "sc-cdn.net", "snap-dev.net", "snapkit.co", "snapads.com", "sc-gw.com"]),
-                  Service(id: "x", name: "X (Twitter)", symbol: "at", domains: ["x.com", "twitter.com", "twimg.com", "t.co", "twttr.com"]),
+                  Service(id: "x", name: "X (Twitter)", symbol: "at", domains: ["x.com", "twitter.com", "twimg.com", "t.co", "twttr.com"], nets: xCorp),
                   Service(id: "reddit", name: "Reddit", symbol: "bubble.left.and.bubble.right.fill", domains: [
                       "reddit.com", "redd.it", "redditstatic.com", "redditmedia.com"]),
                   Service(id: "discord", name: "Discord", symbol: "headphones", domains: [
@@ -309,9 +394,9 @@ jobs:
                   Service(id: "twitch", name: "Twitch", symbol: "video.fill", domains: [
                       "twitch.tv", "ttvnw.net", "jtvnw.net", "twitchcdn.net", "twitchsvc.net", "ext-twitch.tv"]),
                   Service(id: "pinterest", name: "Pinterest", symbol: "pin.fill", domains: ["pinterest.com", "pinterest.fr", "pinimg.com", "pin.it"]),
-                  Service(id: "roblox", name: "Roblox", symbol: "gamecontroller.fill", domains: ["roblox.com", "rbxcdn.com", "rbx.com", "rbxinfra.com"]),
+                  Service(id: "roblox", name: "Roblox", symbol: "gamecontroller.fill", domains: ["roblox.com", "rbxcdn.com", "rbx.com", "rbxinfra.com"], nets: robloxCorp),
                   Service(id: "netflix", name: "Netflix", symbol: "tv.fill", domains: [
-                      "netflix.com", "netflix.net", "nflxvideo.net", "nflximg.net", "nflximg.com", "nflxext.com", "nflxso.net"]),
+                      "netflix.com", "netflix.net", "nflxvideo.net", "nflximg.net", "nflximg.com", "nflxext.com", "nflxso.net"], nets: netflix),
                   Service(id: "disney", name: "Disney+", symbol: "sparkles.tv.fill", domains: [
                       "disneyplus.com", "disney-plus.net", "bamgrid.com", "media.dssott.com"]),
                   Service(id: "prime", name: "Prime Video", symbol: "play.tv.fill", domains: [
@@ -320,8 +405,8 @@ jobs:
                       "chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com"]),
               ]
 
-              static func domains(_ ids: [String]) -> [String] {
-                  all.filter { ids.contains($0.id) }.flatMap(\.domains)
+              static func engine(_ ids: [String], strictMeta: Bool) -> [EngineConfig.Service] {
+                  all.filter { ids.contains($0.id) }.map { $0.engine(strictMeta: strictMeta) }
               }
           }
 
@@ -349,13 +434,27 @@ jobs:
           struct ServicesView: View {
               @Environment(Store.self) private var store
 
+              private var usesMeta: Bool {
+                  let ids = store.settings.services + store.settings.schedules.flatMap { $0.services ?? [] }
+                  return Service.all.contains { $0.usesMeta && ids.contains($0.id) }
+              }
+
               var body: some View {
                   @Bindable var store = store
                   GlassList {
+                      if usesMeta {
+                          Section {
+                              Toggle(isOn: $store.settings.strictMeta) {
+                                  Described(title: "Bloquer tout le réseau de Meta", detail: "Si Instagram ou Facebook passe encore", symbol: "network.slash", color: .relay)
+                              }
+                          } footer: {
+                              Text("Facebook, Messenger et Threads seront coupés aussi. Les messages WhatsApp restent autorisés, mais ses appels peuvent échouer.")
+                          }
+                      }
                       Section {
                           ServiceRows(selected: $store.settings.services)
                       } footer: {
-                          Text("Bloqués en permanence. Pour bloquer à certaines heures seulement, passer par Horaires. Bloquer Facebook peut gêner Instagram, ils partagent des serveurs.")
+                          Text("Bloqués en permanence. Pour bloquer à certaines heures seulement, passer par Horaires. TikTok, Instagram, Facebook, X, Netflix et Roblox sont bloqués par leurs noms et leurs adresses, les autres par leurs noms.")
                       }
                   }
                   .navigationTitle("Services bloqués")
@@ -363,6 +462,8 @@ jobs:
               }
           }
           FIN
+      - name: Appli, partie 2
+        run: |
           cat > App/StatsView.swift <<'FIN'
           import Charts
           import SwiftUI
@@ -502,8 +603,426 @@ jobs:
               }
           }
           FIN
-      - name: Appli, partie 2
+          cat > App/HistoryView.swift <<'FIN'
+          import Charts
+          import SwiftUI
+
+          struct HistoryView: View {
+              private enum Period: Int, CaseIterable {
+                  case day = 1, week = 7, month = 30
+
+                  var label: String {
+                      switch self {
+                      case .day: "24 h"
+                      case .week: "7 jours"
+                      case .month: "30 jours"
+                      }
+                  }
+              }
+
+              private struct Day: Identifiable {
+                  let id: Date
+                  var spans: [ServingSpan]
+              }
+
+              @Environment(Store.self) private var store
+              @State private var period = Period.day
+              @State private var clearing = false
+
+              private var start: Date { Date().addingTimeInterval(-Double(period.rawValue) * 86400) }
+
+              var body: some View {
+                  let spans = store.history.filter { $0.stop > start }
+                  GlassList {
+                      Section {
+                          Picker("Période", selection: $period) {
+                              ForEach(Period.allCases, id: \.self) { Text($0.label).tag($0) }
+                          }
+                          .pickerStyle(.segmented)
+                          if spans.isEmpty {
+                              Text(empty).foregroundStyle(.secondary)
+                          } else {
+                              timeline(spans).frame(height: CGFloat(names(spans).count) * 34 + 30).padding(.vertical, 6)
+                              summary(spans)
+                          }
+                      }
+                      ForEach(days(spans)) { day in
+                          Section(day.id.formatted(.dateTime.weekday(.wide).day().month(.wide))) {
+                              ForEach(day.spans) { row($0) }
+                          }
+                      }
+                  }
+                  .navigationTitle("Bascules")
+                  .navigationBarTitleDisplayMode(.inline)
+                  .toolbar {
+                      Button("Effacer", systemImage: "trash") { clearing = true }.disabled(spans.isEmpty)
+                  }
+                  .confirmationDialog("Effacer l'historique des bascules ?", isPresented: $clearing, titleVisibility: .visible) {
+                      Button("Effacer", role: .destructive) { Task { await store.clearHistory() } }
+                  }
+                  .task {
+                      while !Task.isCancelled {
+                          await store.refreshHistory()
+                          try? await Task.sleep(for: .seconds(5))
+                      }
+                  }
+              }
+
+              private var empty: String {
+                  if !store.isConnected { return "L'historique se lit quand la protection est active." }
+                  if store.settings.logLevel == .none { return "Le niveau de journal « Aucun » n'enregistre rien, pas même les bascules." }
+                  return "Le premier serveur apparaîtra ici dès qu'il aura répondu."
+              }
+
+              private func label(_ span: ServingSpan) -> String { span.server.isEmpty ? "Panne" : span.name }
+
+              private func names(_ spans: [ServingSpan]) -> [String] {
+                  var result: [String] = []
+                  for span in spans where !result.contains(label(span)) { result.append(label(span)) }
+                  return result
+              }
+
+              private func color(_ span: ServingSpan) -> Color {
+                  if span.server.isEmpty { return .red }
+                  return span.server == store.settings.activeServers.first?.id ? .flo : .relay
+              }
+
+              private func timeline(_ spans: [ServingSpan]) -> some View {
+                  Chart(spans) { span in
+                      BarMark(
+                          xStart: .value("Début", max(span.start, start)),
+                          xEnd: .value("Fin", span.stop),
+                          y: .value("Serveur", label(span)),
+                          height: .fixed(16)
+                      )
+                      .foregroundStyle(color(span))
+                      .cornerRadius(3)
+                  }
+                  .chartXScale(domain: start...Date())
+                  .chartYScale(domain: names(spans))
+                  .chartPlotStyle { $0.clipped() }
+                  .chartXAxis {
+                      AxisMarks(values: .automatic(desiredCount: 4)) { _ in
+                          AxisGridLine()
+                          if period == .day {
+                              AxisValueLabel(format: .dateTime.hour(), anchor: .topTrailing)
+                          } else {
+                              AxisValueLabel(format: .dateTime.day().month(.abbreviated), anchor: .topTrailing)
+                          }
+                      }
+                  }
+                  .accessibilityLabel("Serveurs utilisés sur la période")
+              }
+
+              private func summary(_ spans: [ServingSpan]) -> some View {
+                  let switches = spans.filter { ["relay", "back"].contains($0.kind) && $0.start > start }.count
+                  let outages = spans.filter { $0.kind == "down" && $0.start > start }.count
+                  let total = spans.reduce(0) { $0 + seconds($1) }
+                  let first = store.settings.activeServers.first
+                  let share = spans.filter { $0.server == first?.id }.reduce(0) { $0 + seconds($1) }
+                  return VStack(alignment: .leading, spacing: 6) {
+                      LabeledContent("Bascules entre serveurs", value: "\(switches)")
+                      LabeledContent("Pannes de tous les serveurs", value: "\(outages)")
+                      if let first, total > 0 {
+                          LabeledContent("Temps sur \(first.name)", value: (share / total).formatted(.percent.precision(.fractionLength(0...1))))
+                      }
+                  }
+              }
+
+              private func seconds(_ span: ServingSpan) -> Double {
+                  max(0, span.stop.timeIntervalSince(max(span.start, start)))
+              }
+
+              private func days(_ spans: [ServingSpan]) -> [Day] {
+                  var result: [Day] = []
+                  for span in spans.reversed() {
+                      let day = Calendar.current.startOfDay(for: span.start)
+                      if result.last?.id == day {
+                          result[result.count - 1].spans.append(span)
+                      } else {
+                          result.append(Day(id: day, spans: [span]))
+                      }
+                  }
+                  return result
+              }
+
+              private func row(_ span: ServingSpan) -> some View {
+                  HStack(spacing: 12) {
+                      Badge(symbol: symbol(span), color: ["relay", "down"].contains(span.kind) ? .relay : .flo)
+                      VStack(alignment: .leading, spacing: 1) {
+                          Text(title(span))
+                          Text(detail(span)).font(.footnote).foregroundStyle(.secondary)
+                      }
+                      Spacer(minLength: 8)
+                      VStack(alignment: .trailing, spacing: 1) {
+                          Text(span.start.formatted(date: .omitted, time: .standard)).font(.subheadline)
+                          Text(span.end == 0 ? "en cours" : duration(span)).font(.footnote).foregroundStyle(.secondary)
+                      }
+                      .monospacedDigit()
+                  }
+              }
+
+              private func network(_ span: ServingSpan) -> String {
+                  switch span.iface {
+                  case "wifi": "Wi-Fi"
+                  case "cellular": "réseau mobile"
+                  default: "autre réseau"
+                  }
+              }
+
+              private func title(_ span: ServingSpan) -> String {
+                  switch span.kind {
+                  case "relay": "\(span.name) prend le relais"
+                  case "back": "Retour sur \(span.name)"
+                  case "proto": "\(span.name) passe en \(span.proto)"
+                  case "network": "Passage en \(network(span))"
+                  case "down": "Aucun serveur ne répond"
+                  default: "Démarrage sur \(span.name)"
+                  }
+              }
+
+              private func detail(_ span: ServingSpan) -> String {
+                  let place = span.server.isEmpty ? network(span) : "\(span.name) en \(span.proto), \(network(span))"
+                  return span.why.isEmpty ? place : "\(place). \(span.why)"
+              }
+
+              private func symbol(_ span: ServingSpan) -> String {
+                  switch span.kind {
+                  case "relay": "arrow.triangle.swap"
+                  case "back": "arrow.uturn.backward"
+                  case "proto": "arrow.left.arrow.right"
+                  case "network": span.iface == "wifi" ? "wifi" : "antenna.radiowaves.left.and.right"
+                  case "down": "exclamationmark"
+                  default: "power"
+                  }
+              }
+
+              private func duration(_ span: ServingSpan) -> String {
+                  let seconds = span.end - span.t
+                  if seconds < 60 { return "\(seconds) s" }
+                  if seconds < 3600 { return "\(seconds / 60) min" }
+                  return "\(seconds / 3600) h \(seconds / 60 % 60) min"
+              }
+          }
+          FIN
+      - name: Appli, partie 3
         run: |
+          cat > App/CheckView.swift <<'FIN'
+          import Network
+          import SwiftUI
+
+          /// Vérifie depuis l'iPhone ce que le moteur annonce : le chemin réel du DNS et l'effet réel des blocages.
+          struct CheckView: View {
+              private enum Verdict {
+                  case good, bad, unknown
+
+                  var color: Color {
+                      switch self {
+                      case .good: .flo
+                      case .bad: .relay
+                      case .unknown: Color(white: 0.7)
+                      }
+                  }
+
+                  var symbol: String {
+                      switch self {
+                      case .good: "checkmark"
+                      case .bad: "exclamationmark"
+                      case .unknown: "questionmark"
+                      }
+                  }
+              }
+
+              private struct Result: Identifiable {
+                  let id: String
+                  let detail: String
+                  let verdict: Verdict
+              }
+
+              @Environment(Store.self) private var store
+              @State private var results: [Result] = []
+              @State private var running = false
+
+              var body: some View {
+                  GlassList {
+                      Section {
+                          ForEach(results) { result in
+                              Described(title: result.id, detail: result.detail, symbol: result.verdict.symbol, color: result.verdict.color)
+                                  .textSelection(.enabled)
+                          }
+                          if running {
+                              HStack(spacing: 12) {
+                                  ProgressView()
+                                  Text("Contrôle en cours").foregroundStyle(.secondary)
+                              }
+                          }
+                      } footer: {
+                          Text("Le contrôle ouvre vraiment une connexion vers chaque service bloqué, une seule fois, pour voir si elle passe.")
+                      }
+                      if results.contains(where: { $0.verdict == .bad }) {
+                          Section("Que faire") {
+                              Text("Si une réponse arrive par le réseau mobile alors que le Wi-Fi est actif, couper Connectivity Assist dans Réglages, Wi-Fi.")
+                              Text("Si un blocage passe encore, activer le coupe-circuit dans les réglages de FloDNS.")
+                          }
+                      }
+                      Section {
+                          Button("Relancer le contrôle") { Task { await run() } }.disabled(running || !store.isConnected)
+                      }
+                  }
+                  .navigationTitle("Contrôle")
+                  .navigationBarTitleDisplayMode(.inline)
+                  .task { if results.isEmpty { await run() } }
+              }
+
+              private func add(_ title: String, _ detail: String, _ verdict: Verdict) {
+                  results.append(Result(id: title, detail: detail, verdict: verdict))
+              }
+
+              private func run() async {
+                  guard !running else { return }
+                  results = []
+                  guard store.isConnected else {
+                      add("Protection arrêtée", "Activer FloDNS, puis relancer le contrôle.", .unknown)
+                      return
+                  }
+                  running = true
+                  defer { running = false }
+
+                  // Ce nom n'existe que dans le moteur : seule une réponse de FloDNS peut donner cette adresse.
+                  let own = await Probe.addresses("\(UUID().uuidString.lowercased()).flodns.example.com")
+                  // Sur un réseau mobile sans IPv4, iOS la présente en IPv6, avec la même fin.
+                  if own.contains(where: { $0 == "198.18.0.2" || $0.hasSuffix(":c612:2") }) {
+                      add("DNS de l'iPhone", "Les questions d'iOS arrivent bien à FloDNS.", .good)
+                  } else {
+                      add("DNS de l'iPhone", "La question n'est pas passée par FloDNS.", .bad)
+                  }
+
+                  if let current = store.state?.current, let server = store.servingServer {
+                      add("Chiffrement", "\(server.name) en \(current.proto ?? server.proto.rawValue).", .good)
+                  } else {
+                      add("Chiffrement", "Aucun serveur en service.", .unknown)
+                  }
+
+                  let reachable = await !Probe.addresses("example.com").isEmpty
+                  let forged = await Probe.addresses("dnssec-failed.org")
+                  if !reachable {
+                      add("DNSSEC", "Pas de réponse pour un nom normal, contrôle impossible.", .unknown)
+                  } else if forged.isEmpty {
+                      add("DNSSEC", "Un nom à la signature fausse est refusé.", .good)
+                  } else {
+                      add("DNSSEC", "Un nom à la signature fausse est accepté par ce serveur.", .bad)
+                  }
+
+                  guard let inspection = await store.inspect() else {
+                      add("Blocages", "Le moteur n'a pas répondu.", .unknown)
+                      return
+                  }
+                  if inspection.noBypass {
+                      let refused = await Probe.isRefused("8.8.8.8", port: 443)
+                      add("DNS publics", refused ? "La connexion directe à Google DNS est refusée." : "Google DNS est joignable directement.", refused ? .good : .bad)
+                  }
+                  for service in inspection.services { await check(service) }
+              }
+
+              private func check(_ service: Inspection.Service) async {
+                  let title = service.name.replacingOccurrences(of: "Service : ", with: "")
+                  let addresses = await Probe.addresses(service.domain).filter { $0 != "127.0.0.1" && $0 != "::1" }
+                  if let path = await Probe.fetch("https://\(service.domain)/") {
+                      add(title, "\(service.domain) répond encore : \(path).", .bad)
+                      return
+                  }
+                  if !addresses.isEmpty {
+                      add(title, "\(service.domain) donne encore \(addresses[0]), mais la connexion échoue.", .bad)
+                      return
+                  }
+                  guard !service.addr.isEmpty else {
+                      add(title, service.learn ? "Nom bloqué. Aucune adresse apprise pour l'instant." : "Nom bloqué.", .good)
+                      return
+                  }
+                  let refused = await Probe.isRefused(service.addr, port: 443)
+                  add(title, refused ? "Nom bloqué, et adresse \(service.addr) refusée." : "Nom bloqué, mais \(service.addr) reste joignable.", refused ? .good : .bad)
+              }
+          }
+
+          private enum Probe {
+              /// Adresses données par le DNS d'iOS, comme pour n'importe quelle appli.
+              static func addresses(_ host: String) async -> [String] {
+                  await Task.detached { () -> [String] in
+                      var hints = addrinfo()
+                      hints.ai_socktype = SOCK_STREAM
+                      var list: UnsafeMutablePointer<addrinfo>?
+                      guard getaddrinfo(host, nil, &hints, &list) == 0 else { return [] }
+                      defer { freeaddrinfo(list) }
+                      var found: [String] = []
+                      var item = list
+                      while let info = item?.pointee {
+                          var name = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                          if getnameinfo(info.ai_addr, info.ai_addrlen, &name, socklen_t(name.count), nil, 0, NI_NUMERICHOST) == 0 {
+                              found.append(String(cString: name))
+                          }
+                          item = info.ai_next
+                      }
+                      return found
+                  }.value
+              }
+
+              private final class Once: @unchecked Sendable {
+                  private let lock = NSLock()
+                  private var continuation: CheckedContinuation<Bool, Never>?
+
+                  init(_ continuation: CheckedContinuation<Bool, Never>) { self.continuation = continuation }
+
+                  func finish(_ value: Bool) {
+                      lock.lock()
+                      defer { lock.unlock() }
+                      continuation?.resume(returning: value)
+                      continuation = nil
+                  }
+              }
+
+              /// Vrai si aucune connexion ne s'ouvre en 4 secondes.
+              static func isRefused(_ address: String, port: UInt16) async -> Bool {
+                  guard let number = NWEndpoint.Port(rawValue: port) else { return false }
+                  let connection = NWConnection(host: NWEndpoint.Host(address), port: number, using: .tcp)
+                  let refused = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                      let once = Once(continuation)
+                      connection.stateUpdateHandler = { state in
+                          switch state {
+                          case .ready: once.finish(false)
+                          case .failed: once.finish(true)
+                          default: break
+                          }
+                      }
+                      let queue = DispatchQueue(label: "flodns.probe")
+                      connection.start(queue: queue)
+                      queue.asyncAfter(deadline: .now() + 4) { once.finish(true) }
+                  }
+                  connection.cancel()
+                  return refused
+              }
+
+              private final class Metrics: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+                  var path = ""
+
+                  func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+                      guard let last = metrics.transactionMetrics.last else { return }
+                      path = "\(last.remoteAddress ?? "adresse inconnue"), par \(last.isCellular ? "le réseau mobile" : "le Wi-Fi")"
+                  }
+              }
+
+              /// Ouvre la page comme le ferait un navigateur. Rend le chemin suivi si elle répond, nil si elle est bloquée.
+              static func fetch(_ address: String) async -> String? {
+                  guard let url = URL(string: address) else { return nil }
+                  let configuration = URLSessionConfiguration.ephemeral
+                  configuration.timeoutIntervalForRequest = 8
+                  let session = URLSession(configuration: configuration)
+                  defer { session.invalidateAndCancel() }
+                  let metrics = Metrics()
+                  guard (try? await session.data(from: url, delegate: metrics)) != nil else { return nil }
+                  return metrics.path.isEmpty ? "chemin inconnu" : metrics.path
+              }
+          }
+          FIN
           cat > App/Components.swift <<'FIN'
           import SwiftUI
 
@@ -773,7 +1292,7 @@ jobs:
               }
           }
           FIN
-      - name: Appli, partie 3
+      - name: Appli, partie 4
         run: |
           cat > App/StatusView.swift <<'FIN'
           import Charts
@@ -804,6 +1323,7 @@ jobs:
                                   tiles
                               }
                               if store.isConnected { FilterCard() }
+                              if store.isConnected, store.state?.full == true { killSwitch }
                               if let version = store.availableUpdate { Card { UpdateLink(version: version) } }
                               links
                           }
@@ -852,6 +1372,12 @@ jobs:
                   }
               }
 
+              private var killSwitch: some View {
+                  Card {
+                      Described(title: "Coupe-circuit actif", detail: "Tout le trafic passe par FloDNS, aucun autre DNS n'est joignable", symbol: "bolt.shield.fill")
+                  }
+              }
+
               private var tiles: some View {
                   HStack(spacing: 10) {
                       Tile(symbol: "waveform.path.ecg", value: store.state.map { $0.total.formatted() }, label: "requêtes")
@@ -878,45 +1404,39 @@ jobs:
                           }
                           Divider().padding(.vertical, 12)
                       }
-                      if let last = store.state?.last {
-                          HStack {
-                              Described(title: last.title, detail: last.detail, symbol: "exclamationmark", color: .relay)
-                              Spacer()
-                              Text(Date(timeIntervalSince1970: TimeInterval(last.t)), format: .dateTime.day().month(.abbreviated).hour().minute())
-                                  .font(.footnote)
-                                  .foregroundStyle(.secondary)
-                          }
-                          Divider().padding(.vertical, 12)
-                      }
                       if store.settings.mode == .relay {
-                          NavigationLink {
-                              Locked { StatsView() }
-                          } label: {
-                              HStack {
-                                  Described(title: "Statistiques", detail: "Fiabilité des serveurs sur 7 jours", symbol: "chart.bar.fill")
-                                  Spacer()
-                                  Image(systemName: "chevron.right").font(.footnote.bold()).foregroundStyle(Color.secondary)
-                              }
-                              .contentShape(Rectangle())
-                          }
-                          .buttonStyle(.plain)
+                          link("Historique des bascules", switches, "arrow.triangle.swap") { HistoryView() }
+                          Divider().padding(.vertical, 12)
+                          link("Contrôle de protection", "Vérifier le DNS, les fuites et les blocages", "checkmark.shield.fill") { CheckView() }
+                          Divider().padding(.vertical, 12)
+                          link("Statistiques", "Fiabilité des serveurs sur 7 jours", "chart.bar.fill") { StatsView() }
                           Divider().padding(.vertical, 12)
                       }
-                      NavigationLink {
-                          Locked { SettingsView() }
-                      } label: {
-                          HStack {
-                              Described(
-                                  title: "Mode",
-                                  detail: store.settings.mode == .relay ? "Relais automatique" : "DNS natif iOS",
-                                  symbol: "shield.lefthalf.filled")
-                              Spacer()
-                              Image(systemName: "chevron.right").font(.footnote.bold()).foregroundStyle(Color.secondary)
-                          }
-                          .contentShape(Rectangle())
-                      }
-                      .buttonStyle(.plain)
+                      link("Mode", store.settings.mode == .relay ? "Relais automatique" : "DNS natif iOS", "shield.lefthalf.filled") { SettingsView() }
                   }
+              }
+
+              private var switches: String {
+                  guard let state = store.state else { return "Quel serveur a servi, quand et pourquoi" }
+                  guard let last = state.switched else { return "Aucune bascule entre serveurs" }
+                  let date = last.start.formatted(.dateTime.day().month(.abbreviated).hour().minute())
+                  return "\(state.switches) sur 24 h. Dernière : \(last.name), \(date)"
+              }
+
+              private func link<Target: View>(
+                  _ title: String, _ detail: String, _ symbol: String, @ViewBuilder target: @escaping () -> Target
+              ) -> some View {
+                  NavigationLink {
+                      Locked { target() }
+                  } label: {
+                      HStack {
+                          Described(title: title, detail: detail, symbol: symbol)
+                          Spacer()
+                          Image(systemName: "chevron.right").font(.footnote.bold()).foregroundStyle(Color.secondary)
+                      }
+                      .contentShape(Rectangle())
+                  }
+                  .buttonStyle(.plain)
               }
           }
 
@@ -959,6 +1479,14 @@ jobs:
                                   }
                               }
                               .buttonStyle(.glass)
+                              .lineLimit(1)
+                              .minimumScaleFactor(0.7)
+                              if let refused = store.state?.refused, refused > 0 {
+                                  Text("\(refused.formatted()) connexions refusées vers des adresses ou des services bloqués")
+                                      .font(.footnote)
+                                      .foregroundStyle(.secondary)
+                                      .padding(.top, 10)
+                              }
                           }
                       }
                       .sheet(isPresented: $showsRecent) { Locked { BrokenSiteView() } }
@@ -1054,7 +1582,8 @@ jobs:
                           center
                       }
                       .padding(8)
-                      .frame(width: 224, height: 224)
+                      .aspectRatio(1, contentMode: .fit)
+                      .containerRelativeFrame(.horizontal) { width, _ in min(224, width * 0.56) }
                       .contentShape(Circle())
                   }
                   .buttonStyle(.plain)
@@ -1139,7 +1668,7 @@ jobs:
                           .font(.caption)
                           .foregroundStyle(serving || failed ? color : Color.secondary)
                   }
-                  .frame(width: 88)
+                  .frame(minWidth: 72, idealWidth: 84, maxWidth: 120)
                   .animation(.bouncy, value: serving)
                   .accessibilityElement(children: .combine)
               }
@@ -1163,7 +1692,7 @@ jobs:
                           .lineLimit(1)
                           .minimumScaleFactor(0.6)
                           .padding(.top, 4)
-                      Text(label).font(.footnote).foregroundStyle(.secondary)
+                      Text(label).font(.footnote).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.6)
                   }
                   .frame(maxWidth: .infinity, alignment: .leading)
                   .padding(14)
@@ -1181,15 +1710,25 @@ jobs:
                       HStack {
                           Text("Latence").font(.headline)
                           Spacer()
-                          Text("30 dernières minutes").font(.subheadline).foregroundStyle(.secondary)
+                          Text("30 dernières minutes").font(.subheadline).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.7)
                       }
                       LatencyChart(
-                          samples: store.state?.samples ?? [], servers: store.settings.servers,
+                          samples: recent, servers: store.settings.servers,
                           primary: store.state?.first, notice: notice
                       )
                       .frame(height: 130)
                       .padding(.top, 12)
                   }
+          FIN
+      - name: Appli, partie 5
+        run: |
+          cat >> App/StatusView.swift <<'FIN'
+              }
+
+              /// Le moteur peut garder des mesures plus vieilles que la demi-heure affichée.
+              private var recent: [EngineState.Sample] {
+                  let oldest = Int(Date().timeIntervalSince1970) - 1795
+                  return (store.state?.samples ?? []).filter { $0.t >= oldest }
               }
 
               private var notice: String {
@@ -1215,10 +1754,6 @@ jobs:
                   var result: [Segment] = []
                   for sample in samples {
                       if let last = result.last, last.server == sample.server, let end = last.points.last, sample.t - end.t < 300 {
-          FIN
-      - name: Appli, partie 4
-        run: |
-          cat >> App/StatusView.swift <<'FIN'
                           result[result.count - 1].points.append(sample)
                       } else {
                           result.append(Segment(id: result.count, server: sample.server, points: [sample]))
@@ -1253,6 +1788,7 @@ jobs:
                       }
                   }
                   .chartXScale(domain: range)
+                  .chartPlotStyle { $0.clipped() }
                   .chartYScale(domain: 0...top)
                   .chartYAxis {
                       AxisMarks(position: .trailing, values: .automatic(desiredCount: 3)) { _ in
@@ -1261,11 +1797,18 @@ jobs:
                       }
                   }
                   .chartXAxis {
-                      AxisMarks(values: .stride(by: .minute, count: 10)) { _ in
-                          AxisValueLabel(format: .dateTime.hour().minute())
+                      AxisMarks(values: ticks(range)) { _ in
+                          AxisValueLabel(format: .dateTime.hour().minute(), anchor: .top)
                       }
                   }
                   .accessibilityLabel("Latence des 30 dernières minutes")
+              }
+
+              /// Dizaines de minutes, sauf trop près des bords où l'heure serait coupée.
+              private func ticks(_ range: ClosedRange<Date>) -> [Date] {
+                  let first = (range.lowerBound.timeIntervalSince1970 / 600).rounded(.up) * 600
+                  return (0...3).map { Date(timeIntervalSince1970: first + Double($0) * 600) }
+                      .filter { $0 > range.lowerBound.addingTimeInterval(120) && $0 < range.upperBound.addingTimeInterval(-120) }
               }
 
               private func date(_ point: EngineState.Sample) -> Date {
@@ -1314,7 +1857,9 @@ jobs:
                       )
                       .foregroundStyle(color(segment))
                       .symbolSize(segment.server == primary ? 20 : 50)
-                      .annotation(position: .top, alignment: .leading) {
+                      .annotation(
+                          position: .top, alignment: .leading, overflowResolution: .init(x: .fit(to: .chart), y: .fit(to: .chart))
+                      ) {
                           if segment.server != primary {
                               Text(servers.first { $0.id == segment.server }?.name ?? "Relais")
                                   .font(.caption2.weight(.semibold))
@@ -1325,7 +1870,7 @@ jobs:
               }
           }
           FIN
-      - name: Appli, partie 5
+      - name: Appli, partie 6
         run: |
           cat > App/ServersView.swift <<'FIN'
           import SwiftUI
@@ -1762,7 +2307,7 @@ jobs:
               }
           }
           FIN
-      - name: Appli, partie 6
+      - name: Appli, partie 7
         run: |
           cat > App/ProfilesView.swift <<'FIN'
           import SwiftUI
@@ -2030,7 +2575,7 @@ jobs:
               }
           }
           FIN
-      - name: Appli, partie 7
+      - name: Appli, partie 8
         run: |
           cat > App/FiltersView.swift <<'FIN'
           import SwiftUI
@@ -2258,8 +2803,74 @@ jobs:
               }
           }
           FIN
+      - name: Appli, partie 9
+        run: |
           cat > App/JournalView.swift <<'FIN'
           import SwiftUI
+          import UniformTypeIdentifiers
+
+          /// Export du journal, écrit au moment du partage seulement.
+          struct LogFile: Transferable {
+              enum Format: String, CaseIterable, Identifiable {
+                  case txt, csv, json
+
+                  var id: String { rawValue }
+                  var label: String {
+                      switch self {
+                      case .txt: "Texte"
+                      case .csv: "Tableur (CSV)"
+                      case .json: "JSON"
+                      }
+                  }
+              }
+
+              struct Entry: Codable {
+                  var date: Date
+                  var status: String
+                  var title: String
+                  var detail: String
+              }
+
+              static let folder = FileManager.default.temporaryDirectory.appendingPathComponent("export")
+
+              let format: Format
+              let entries: [Entry]
+
+              static var transferRepresentation: some TransferRepresentation {
+                  FileRepresentation(exportedContentType: .data) { file in SentTransferredFile(try file.write()) }
+              }
+
+              private func write() throws -> URL {
+                  try? FileManager.default.removeItem(at: Self.folder)
+                  try FileManager.default.createDirectory(at: Self.folder, withIntermediateDirectories: true)
+                  let url = Self.folder.appendingPathComponent("journal-flodns.\(format.rawValue)")
+                  try content().write(to: url, options: .completeFileProtection)
+                  return url
+              }
+
+              private func content() throws -> Data {
+                  switch format {
+                  case .txt:
+                      return Data(entries.map { fields($0).joined(separator: "\t") }.joined(separator: "\n").utf8)
+                  case .csv:
+                      let lines = [["date", "état", "titre", "détail"]] + entries.map { fields($0) }
+                      return Data(lines.map { $0.map(Self.quoted).joined(separator: ";") }.joined(separator: "\r\n").utf8)
+                  case .json:
+                      let encoder = JSONEncoder()
+                      encoder.dateEncodingStrategy = .iso8601
+                      encoder.outputFormatting = [.prettyPrinted, .withoutEscapingSlashes]
+                      return try encoder.encode(entries)
+                  }
+              }
+
+              private func fields(_ entry: Entry) -> [String] {
+                  [entry.date.formatted(.iso8601), entry.status, entry.title, entry.detail]
+              }
+
+              private static func quoted(_ text: String) -> String {
+                  "\"" + text.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+              }
+          }
 
           struct JournalView: View {
               private enum Content: String, CaseIterable {
@@ -2286,6 +2897,19 @@ jobs:
                   }
               }
 
+              private enum Period: Int, CaseIterable {
+                  case all = 0, quarter = 15, hour = 60, day = 1440
+
+                  var label: String {
+                      switch self {
+                      case .all: "Tout"
+                      case .quarter: "15 dernières minutes"
+                      case .hour: "Dernière heure"
+                      case .day: "24 dernières heures"
+                      }
+                  }
+              }
+
               private struct Row: Identifiable {
                   let id: String
                   let title: String
@@ -2299,11 +2923,15 @@ jobs:
               @Environment(Store.self) private var store
               @State private var content = Content.all
               @State private var status = Status.all
+              @State private var period = Period.all
               @State private var search = ""
               @State private var clearing = false
 
+              private var filtered: Bool { !search.isEmpty || status != .all || period != .all }
+
               var body: some View {
                   @Bindable var store = store
+                  let rows = self.rows
                   NavigationStack {
                       List {
                           Picker("Contenu du journal", selection: $content) {
@@ -2312,6 +2940,19 @@ jobs:
                           .pickerStyle(.segmented)
                           .listRowBackground(Color.clear)
                           .listRowSeparator(.hidden)
+                          if filtered {
+                              HStack {
+                                  Text("\(rows.count.formatted()) résultats").foregroundStyle(.secondary)
+                                  Spacer()
+                                  Button("Retirer les filtres") {
+                                      search = ""
+                                      status = .all
+                                      period = .all
+                                  }
+                              }
+                              .font(.footnote)
+                              .listRowBackground(Color.clear)
+                          }
                           ForEach(rows) { row in
                               line(row)
                           }
@@ -2320,7 +2961,10 @@ jobs:
                       .scrollContentBackground(.hidden)
                       .background { Backdrop() }
                       .overlay { if rows.isEmpty { empty } }
-                      .searchable(text: $search, prompt: "Rechercher")
+                      .searchable(
+                          text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "Domaine, serveur, filtre, état")
+                      .textInputAutocapitalization(.never)
+                      .autocorrectionDisabled()
                       .navigationTitle("Journal")
                       .toolbar {
                           ToolbarItem(placement: .topBarLeading) {
@@ -2333,13 +2977,25 @@ jobs:
                                       ForEach(Status.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                                   }
                                   .pickerStyle(.menu)
+                                  Picker("Période", selection: $period) {
+                                      ForEach(Period.allCases, id: \.self) { Text($0.label).tag($0) }
+                                  }
+                                  .pickerStyle(.menu)
                               } label: {
-                                  Label("Niveau et filtre", systemImage: "line.3.horizontal.decrease")
+                                  Label("Niveau et filtres", systemImage: "line.3.horizontal.decrease")
                               }
                           }
                           ToolbarItemGroup(placement: .topBarTrailing) {
-                              ShareLink(item: export) { Label("Exporter", systemImage: "square.and.arrow.up") }
-                                  .disabled(rows.isEmpty)
+                              Menu {
+                                  ForEach(LogFile.Format.allCases) { format in
+                                      ShareLink(item: LogFile(format: format, entries: entries(rows)), preview: SharePreview("Journal FloDNS")) {
+                                          Text(format.label)
+                                      }
+                                  }
+                              } label: {
+                                  Label("Exporter", systemImage: "square.and.arrow.up")
+                              }
+                              .disabled(rows.isEmpty)
                               Button("Effacer", systemImage: "trash") { clearing = true }
                                   .disabled(!store.isConnected)
                           }
@@ -2396,7 +3052,7 @@ jobs:
                           return "Le niveau Normal n'enregistre que les requêtes bloquées ou échouées. Pour toutes les voir, choisir Détaillé en haut à gauche."
                       }
                   }
-                  return search.isEmpty ? "Les prochaines entrées apparaîtront ici." : "Aucun résultat pour « \(search) »."
+                  return filtered ? "Aucun résultat avec ces filtres." : "Les prochaines entrées apparaîtront ici."
               }
 
               private var rows: [Row] {
@@ -2404,11 +3060,16 @@ jobs:
                   switch content {
                   case .events: all = eventRows
                   case .queries: all = queryRows
-                  case .all: all = (eventRows + queryRows).sorted { $0.date > $1.date }
+                  case .all: all = status == .all ? (eventRows + queryRows).sorted { $0.date > $1.date } : queryRows
                   }
-                  guard !search.isEmpty else { return all }
-                  return all.filter {
-                      $0.title.localizedCaseInsensitiveContains(search) || $0.detail.localizedCaseInsensitiveContains(search)
+                  let words = search.split(separator: " ")
+                  let oldest = period == .all ? Date.distantPast : Date().addingTimeInterval(-Double(period.rawValue) * 60)
+                  guard filtered else { return all }
+                  return all.filter { row in
+                      row.date >= oldest && words.allSatisfy { word in
+                          row.title.localizedCaseInsensitiveContains(word) || row.detail.localizedCaseInsensitiveContains(word)
+                              || row.status.localizedCaseInsensitiveContains(word)
+                      }
                   }
               }
 
@@ -2469,15 +3130,12 @@ jobs:
                       : date.formatted(.dateTime.day().month(.abbreviated).hour().minute())
               }
 
-              private var export: String {
-                  rows.map { row in
-                      [row.date.formatted(date: .numeric, time: .standard), row.status, row.title, row.detail].joined(separator: "\t")
-                  }
-                  .joined(separator: "\n")
+              private func entries(_ rows: [Row]) -> [LogFile.Entry] {
+                  rows.map { LogFile.Entry(date: $0.date, status: $0.status, title: $0.title, detail: $0.detail) }
               }
           }
           FIN
-      - name: Appli, partie 8
+      - name: Appli, partie 10
         run: |
           cat > App/SettingsView.swift <<'FIN'
           import AppIntents
@@ -2487,6 +3145,7 @@ jobs:
           struct SettingsView: View {
               @Environment(Store.self) private var store
               @State private var importing = false
+              @State private var wiping = false
 
               var body: some View {
                   @Bindable var store = store
@@ -2503,6 +3162,7 @@ jobs:
                       } header: {
                           Text("Mode")
                       }
+                      if store.settings.mode == .relay { killSwitch }
                       failover
                       privacy
                       access
@@ -2526,11 +3186,21 @@ jobs:
                               Text("7 jours").tag(7)
                               Text("30 jours").tag(30)
                           }
+                          Picker("Requêtes gardées", selection: $store.settings.maxQueries) {
+                              Text("500, environ 60 Ko").tag(500)
+                              Text("1 000, environ 120 Ko").tag(1000)
+                              Text("2 500, environ 300 Ko").tag(2500)
+                              Text("5 000, environ 600 Ko").tag(5000)
+                          }
+                          Toggle(isOn: $store.settings.keepQueries) {
+                              Described(title: "Garder les requêtes sur le disque", detail: "Sinon elles disparaissent quand la protection s'arrête")
+                          }
                       } header: {
                           Text("Journal")
                       } footer: {
-                          Text(store.settings.logLevel.help + " Tout reste sur cet iPhone. Les requêtes, 1 000 au plus, ne sont jamais écrites sur le disque.")
+                          Text(store.settings.logLevel.help + " Tout reste sur cet iPhone, hors de la sauvegarde iCloud.")
                       }
+                      storage
                       Section {
                           ShareLink("Exporter la configuration", item: AppSettings.file)
                           Button("Importer une configuration", systemImage: "square.and.arrow.down") { importing = true }
@@ -2546,7 +3216,52 @@ jobs:
                       if case .success(let url) = result { store.importSettings(from: url) }
                   }
                   .onAppear { store.settings.save() }
+                  .task { await store.refreshStorage() }
+                  .confirmationDialog("Effacer toutes les traces ?", isPresented: $wiping, titleVisibility: .visible) {
+                      Button("Tout effacer", role: .destructive) {
+                          Task {
+                              await store.wipe()
+                              await store.refreshStorage()
+                          }
+                      }
+                  } message: {
+                      Text("Journal, historique des bascules et statistiques. Les réglages sont conservés.")
+                  }
               }
+
+              private var killSwitch: some View {
+                  @Bindable var store = store
+                  return Section {
+                      Toggle(isOn: $store.settings.killSwitch) {
+                          Described(title: "Coupe-circuit", detail: "Rien ne sort sans passer par FloDNS", symbol: "bolt.shield.fill")
+                      }
+                      Toggle(isOn: $store.settings.noBypass) {
+                          Described(title: "Empêcher le contournement", detail: "Bloque les DNS publics et le Relais privé iCloud", symbol: "nosign")
+                      }
+                      .disabled(store.settings.killSwitch)
+                  } header: {
+                      Text("Étanchéité")
+                  } footer: {
+                      Text("Avec le coupe-circuit, tout le trafic de l'iPhone traverse FloDNS avant de rejoindre directement sa destination, sans serveur intermédiaire. Toute question DNS envoyée ailleurs est reprise par les serveurs choisis, et si le tunnel tombe, Internet est coupé. Il consomme plus de batterie. Le couper avant d'installer une mise à jour, sinon iOS peut perdre tout accès à Internet jusqu'au redémarrage. Il ne s'applique pas sur les réseaux où une règle arrête FloDNS.")
+                  }
+              }
+
+              private var storage: some View {
+                  Section {
+                      if let use = store.storage {
+                          LabeledContent("Journal", value: size(use.log))
+                          LabeledContent("Historique des bascules", value: size(use.history))
+                          LabeledContent("Statistiques", value: size(use.stats))
+                          LabeledContent("Listes de blocage", value: size(use.lists))
+                      }
+                      Button("Effacer toutes les traces", role: .destructive) { wiping = true }
+                          .disabled(!store.isConnected)
+                  } header: {
+                      Text("Stockage")
+                  }
+              }
+
+              private func size(_ bytes: Int) -> String { Int64(bytes).formatted(.byteCount(style: .file)) }
 
               private var failover: some View {
                   @Bindable var store = store
@@ -2587,6 +3302,12 @@ jobs:
                       }
                       Toggle(isOn: $store.settings.ephemeral) {
                           Described(title: "Clés à usage unique", detail: "DNSCrypt uniquement", symbol: "key.fill")
+                      }
+                      Toggle(isOn: $store.settings.rebind) {
+                          Described(title: "Refuser les adresses locales piégées", detail: "Un site public ne peut plus viser la box ou le NAS", symbol: "house.lodge.fill")
+                      }
+                      Toggle(isOn: $store.settings.hideScreen) {
+                          Described(title: "Masquer dans le sélecteur d'applis", symbol: "eye.slash.fill")
                       }
                   } header: {
                       Text("Confidentialité")
@@ -2692,7 +3413,7 @@ jobs:
               }
           }
           FIN
-      - name: Appli, partie 9
+      - name: Appli, partie 11
         run: |
           cat > App/Settings.swift <<'FIN'
           import Foundation
@@ -3083,8 +3804,8 @@ jobs:
               var servers = Server.preselection
               var profiles = [Profile(id: "main", name: "Principal", servers: Server.preselection)]
               var profileID = "main"
-              /// Format des réglages : 1 depuis la 0.3.2, 2 depuis la 0.4.0, 3 depuis la 0.5.0.
-              var revision = 3
+              /// Format des réglages : 1 depuis la 0.3.2, 2 depuis la 0.4.0, 3 depuis la 0.5.0, 4 depuis la 0.6.0.
+              var revision = 4
               var rules: [Rule] = []
               var applyByDefault = true
 
@@ -3098,6 +3819,11 @@ jobs:
               var requireNoLog = true
               var anonymize = false
               var ephemeral = false
+              /// Coupe-circuit : tout le trafic passe par le tunnel, et rien ne sort sans lui.
+              var killSwitch = false
+              var noBypass = true
+              var rebind = false
+              var hideScreen = true
               var cacheSize = 4096
 
               var lists = [
@@ -3110,9 +3836,24 @@ jobs:
                   BlockList(
                       id: "oisd", name: "Publicités, liste réduite", detail: "OISD Small",
                       url: "https://small.oisd.nl/domainswild2", enabled: false),
+                  BlockList(
+                      id: "apple", name: "Pistage par Apple", detail: "HaGeZi Native Tracker, Apple",
+                      url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/native.apple-onlydomains.txt", enabled: false),
+                  BlockList(
+                      id: "tiktok", name: "Pistage par TikTok", detail: "HaGeZi Native Tracker, dans toutes les applis",
+                      url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/native.tiktok-onlydomains.txt", enabled: false),
+                  BlockList(
+                      id: "doh", name: "Serveurs DNS publics", detail: "HaGeZi DoH, complète « Empêcher le contournement »",
+                      url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/doh-onlydomains.txt", enabled: false),
               ]
               var services: [String] = []
+              /// Bloque tout le réseau de Meta quand Instagram ou Facebook est bloqué.
+              var strictMeta = false
               var blocked: [String] = []
+          FIN
+      - name: Appli, partie 12
+        run: |
+          cat >> App/Settings.swift <<'FIN'
               var allowed: [String] = []
               var blockedIPs: [String] = []
               var cloaks: [Pair] = []
@@ -3124,6 +3865,8 @@ jobs:
 
               var logLevel = LogLevel.normal
               var keepDays = 7
+              var maxQueries = 1000
+              var keepQueries = false
               var blockStats = false
               var notify = false
               var lock = false
@@ -3141,10 +3884,6 @@ jobs:
                       id: profileID, name: profiles[index].name, servers: servers, timeout: timeout, tries: tries,
                       returnToFirst: returnToFirst, reopen: reopen, fallbackSystem: fallbackSystem, requireDNSSEC: requireDNSSEC,
                       requireNoLog: requireNoLog, anonymize: anonymize, ephemeral: ephemeral)
-          FIN
-      - name: Appli, partie 10
-        run: |
-          cat >> App/Settings.swift <<'FIN'
               }
 
               mutating func switchProfile(to id: String) {
@@ -3216,6 +3955,10 @@ jobs:
                   return mode != other.mode || rules != other.rules || applyByDefault != other.applyByDefault || engine != target
               }
 
+              var blocksServices: Bool {
+                  !services.isEmpty || schedules.contains { !($0.services ?? []).isEmpty }
+              }
+
               var hasFilters: Bool {
                   !services.isEmpty || !blocked.isEmpty || !blockedIPs.isEmpty || lists.contains(where: \.enabled)
                       || schedules.contains { !$0.domains.isEmpty || !($0.services ?? []).isEmpty }
@@ -3247,9 +3990,13 @@ jobs:
                   c.ephemeral = ephemeral
                   c.cacheSize = cacheSize
                   c.lists = lists.filter(\.enabled).map { EngineConfig.List(name: $0.name, url: $0.url) }
-                  c.services = Service.all.filter { services.contains($0.id) }.map {
-                      EngineConfig.Service(name: "Service : \($0.name)", domains: $0.domains)
-                  }
+                  c.services = Service.engine(services, strictMeta: strictMeta)
+                  c.full = killSwitch
+                  c.noBypass = noBypass
+                  c.known = servers.flatMap(\.usableIPs)
+                  c.rebind = rebind
+                  c.maxQueries = maxQueries
+                  c.keepQueries = keepQueries
                   c.blockStats = blockStats
                   c.notify = notify
                   c.updateHours = checkUpdates ? updateHours : 0
@@ -3261,7 +4008,7 @@ jobs:
                   c.schedules = schedules.map {
                       EngineConfig.Schedule(
                           days: $0.days, from: Schedule.text($0.from), to: Schedule.text($0.to),
-                          domains: $0.domains + Service.domains($0.services ?? []))
+                          domains: $0.domains, services: Service.engine($0.services ?? [], strictMeta: strictMeta))
                   }
                   c.blockIPv6 = blockIPv6
                   c.blockUnqualified = blockUnqualified
@@ -3330,7 +4077,12 @@ jobs:
                       } else if saved["logEvents"] as? Bool == false {
                           settings.logLevel = .none
                       }
-                      settings.revision = 3
+                  }
+                  if revision < 4 {
+                      for list in AppSettings().lists where !settings.lists.contains(where: { $0.id == list.id }) {
+                          settings.lists.append(list)
+                      }
+                      settings.revision = 4
                   }
                   return settings
               }
@@ -3398,7 +4150,7 @@ jobs:
               }
           }
           FIN
-      - name: Appli, partie 11
+      - name: Appli, partie 13
         run: |
           cat > App/Store.swift <<'FIN'
           import Foundation
@@ -3441,6 +4193,12 @@ jobs:
               /// Premier serveur utilisable sur le réseau en cours.
               var first: String
               var level: Int
+              /// Bascules entre serveurs sur 24 heures, et la dernière.
+              var switches: Int
+              var switched: ServingSpan?
+              /// Connexions refusées depuis le démarrage.
+              var refused: Int
+              var full: Bool
 
               var current: ServerState? { servers.first { $0.state == "current" } }
           }
@@ -3465,6 +4223,46 @@ jobs:
               var events: [Event] = []
               var queries: [Query] = []
               var details: [Event] = []
+              var seq = 0
+          }
+
+          /// Période pendant laquelle le même serveur a servi, avec le même protocole et sur le même réseau.
+          struct ServingSpan: Decodable, Identifiable {
+              var t: Int
+              var end: Int
+              var server: String
+              var name: String
+              var proto: String
+              var iface: String
+              var kind: String
+              var why: String
+
+              var id: String { "\(t) \(server) \(proto) \(iface)" }
+              var start: Date { Date(timeIntervalSince1970: TimeInterval(t)) }
+              var stop: Date { end == 0 ? Date() : Date(timeIntervalSince1970: TimeInterval(end)) }
+          }
+
+          private struct HistoryReply: Decodable {
+              var spans: [ServingSpan]
+          }
+
+          struct DiskUse: Decodable {
+              var log: Int
+              var history: Int
+              var stats: Int
+              var lists: Int
+          }
+
+          struct Inspection: Decodable {
+              struct Service: Decodable {
+                  var name: String
+                  var domain: String
+                  var addr: String
+                  var learn: Bool
+              }
+
+              var services: [Service]
+              var noBypass: Bool
           }
 
           struct EngineStats: Decodable {
@@ -3558,6 +4356,7 @@ jobs:
               var domain: String?
               var minutes: Int?
               var level: Int?
+              var since: Int?
           }
 
           private struct TestReply: Decodable {
@@ -3607,6 +4406,8 @@ jobs:
               private(set) var state: EngineState?
               private(set) var log = EngineLog()
               private(set) var stats: EngineStats?
+              private(set) var history: [ServingSpan] = []
+              private(set) var storage: DiskUse?
               private(set) var recent: [RecentBlock] = []
               private(set) var unlocked = false
               private(set) var updateCheck: UpdateCheck?
@@ -3800,6 +4601,10 @@ jobs:
                   proto.providerBundleIdentifier = tunnelID
                   proto.serverAddress = "FloDNS"
                   proto.providerConfiguration = ["config": String(decoding: config, as: UTF8.self)]
+                  proto.includeAllNetworks = settings.killSwitch
+                  proto.excludeLocalNetworks = true
+                  // Ferme aussi les connexions déjà ouvertes vers un service qui vient d'être bloqué.
+                  proto.enforceRoutes = !settings.killSwitch && settings.blocksServices
                   manager.protocolConfiguration = proto
                   manager.localizedDescription = "FloDNS"
                   manager.isEnabled = true
@@ -3873,6 +4678,10 @@ jobs:
               }
 
               /// Enregistre, puis applique les changements une fois l'utilisateur arrêté de modifier.
+          FIN
+      - name: Appli, partie 14
+        run: |
+          cat >> App/Store.swift <<'FIN'
               func settingsChanged() {
                   settings.save()
                   pending?.cancel()
@@ -3914,17 +4723,43 @@ jobs:
               }
 
               func refreshLog() async {
-                  guard let data = await remote("log") else { return }
+                  guard let data = await remote("log", since: log.seq) else { return }
                   if let log = try? JSONDecoder().decode(EngineLog.self, from: data) { self.log = log }
               }
 
               func clearLog() async {
                   _ = await remote("clear")
-          FIN
-      - name: Appli, partie 12
-        run: |
-          cat >> App/Store.swift <<'FIN'
                   await refreshLog()
+              }
+
+              /// Journal, historique, statistiques et fichiers exportés.
+              func wipe() async {
+                  _ = await remote("wipe")
+                  try? FileManager.default.removeItem(at: LogFile.folder)
+                  log = EngineLog()
+                  history = []
+                  stats = nil
+                  await refresh()
+              }
+
+              func refreshHistory() async {
+                  guard let data = await remote("history") else { return }
+                  if let reply = try? JSONDecoder().decode(HistoryReply.self, from: data) { history = reply.spans }
+              }
+
+              func clearHistory() async {
+                  _ = await remote("clearHistory")
+                  await refreshHistory()
+              }
+
+              func refreshStorage() async {
+                  guard let data = await remote("storage") else { return }
+                  if let storage = try? JSONDecoder().decode(DiskUse.self, from: data) { self.storage = storage }
+              }
+
+              func inspect() async -> Inspection? {
+                  guard let data = await remote("inspect") else { return nil }
+                  return try? JSONDecoder().decode(Inspection.self, from: data)
               }
 
               func refreshStats() async {
@@ -3958,11 +4793,12 @@ jobs:
                   await refreshRecent()
               }
 
-              private func remote(_ action: String, domain: String? = nil, minutes: Int? = nil, level: Int? = nil) async -> Data? {
+              private func remote(_ action: String, domain: String? = nil, minutes: Int? = nil, level: Int? = nil, since: Int? = nil) async -> Data? {
                   guard status == .connected, let link else { return nil }
                   return await Self.local(
                       Command(
-                          cmd: "remote", port: link.port, token: link.token, action: action, domain: domain, minutes: minutes, level: level))
+                          cmd: "remote", port: link.port, token: link.token, action: action, domain: domain, minutes: minutes, level: level,
+                          since: since))
               }
 
               // MARK: Mise à jour du moteur
@@ -4153,6 +4989,10 @@ jobs:
               struct Service: Codable, Equatable {
                   var name: String
                   var domains: [String]
+                  var learn: Bool?
+                  var nets: [String]?
+                  var seeds: [String]?
+                  var spare: [String]?
               }
 
               struct Pair: Codable, Equatable {
@@ -4165,6 +5005,7 @@ jobs:
                   var from: String
                   var to: String
                   var domains: [String]
+                  var services: [Service]?
               }
 
               var dir = ""
@@ -4196,6 +5037,12 @@ jobs:
               var rules: [Rule] = []
               var logLevel = 2
               var keepDays = 7
+              var maxQueries = 1000
+              var keepQueries = false
+              var noBypass = true
+              var full = false
+              var known: [String] = []
+              var rebind = false
               var port = 0
               var token = ""
 
@@ -4214,7 +5061,13 @@ jobs:
               /// Complète les champs qui dépendent du processus : dossier de travail, relais, fuseau horaire.
               mutating func localize(folder: String) {
                   let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-                  dir = base.appendingPathComponent(folder).path
+                  var work = base.appendingPathComponent(folder)
+                  dir = work.path
+                  // Le journal et l'historique ne partent pas dans la sauvegarde iCloud.
+                  try? FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+                  var values = URLResourceValues()
+                  values.isExcludedFromBackup = true
+                  try? work.setResourceValues(values)
                   relays = ["relays", "odoh-relays"].compactMap { Bundle.main.path(forResource: $0, ofType: "md") }
                   tzOffset = TimeZone.current.secondsFromGMT()
               }
@@ -4228,7 +5081,18 @@ jobs:
           private let output: flo_output = { data, length in
               guard let data else { return }
               let packet = Data(bytes: data, count: Int(length))
-              PacketTunnelProvider.current?.packetFlow.writePackets([packet], withProtocols: [NSNumber(value: AF_INET)])
+              let family = data.pointee >> 4 == 6 ? AF_INET6 : AF_INET
+              PacketTunnelProvider.current?.packetFlow.writePackets([packet], withProtocols: [NSNumber(value: family)])
+          }
+
+          private let wall: flo_wall = { routes in
+              PacketTunnelProvider.current?.apply(Data(String(cString: routes).utf8))
+          }
+
+          /// Adresses à refuser : adresse et masque en IPv4, adresse et longueur en IPv6.
+          private struct Routes: Decodable {
+              var v4: [[String]] = []
+              var v6: [[String]] = []
           }
 
           private let notice: flo_notice = { title, body in
@@ -4244,6 +5108,7 @@ jobs:
               private let monitor = NWPathMonitor()
               private var interface = "none"
               private var route = ""
+              private var full = false
 
               override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
                   guard
@@ -4266,24 +5131,47 @@ jobs:
 
                   FloNotice(notice)
 
-                  // Seul le serveur DNS local passe par le tunnel, le reste du trafic n'est pas touché.
-                  let ipv4 = NEIPv4Settings(addresses: ["198.18.0.1"], subnetMasks: ["255.255.255.255"])
-                  ipv4.includedRoutes = [NEIPv4Route(destinationAddress: "198.18.0.2", subnetMask: "255.255.255.255")]
-                  let dns = NEDNSSettings(servers: ["198.18.0.2"])
-                  dns.matchDomains = [""]
-                  let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
-                  settings.ipv4Settings = ipv4
-                  settings.dnsSettings = dns
-                  settings.mtu = NSNumber(value: 4200)
-
+                  full = config.full
+                  let routes = try? JSONDecoder().decode(Routes.self, from: Engine.command(Data(#"{"cmd":"routes"}"#.utf8)))
                   Self.current = self
-                  setTunnelNetworkSettings(settings) { [weak self] error in
+                  setTunnelNetworkSettings(network(routes ?? Routes())) { [weak self] error in
                       if error == nil {
+                          FloWall(wall)
                           self?.readPackets()
                           self?.watchNetwork()
                       }
                       completionHandler(error)
                   }
+              }
+
+              /// Sans coupe-circuit, seuls le serveur DNS local et les adresses à refuser passent par le tunnel.
+              private func network(_ routes: Routes) -> NEPacketTunnelNetworkSettings {
+                  let ipv4 = NEIPv4Settings(addresses: ["198.18.0.1"], subnetMasks: ["255.255.255.255"])
+                  var routes4 = [NEIPv4Route(destinationAddress: "198.18.0.2", subnetMask: "255.255.255.255")]
+                  for route in routes.v4 { routes4.append(NEIPv4Route(destinationAddress: route[0], subnetMask: route[1])) }
+                  ipv4.includedRoutes = full ? [NEIPv4Route.default()] : routes4
+                  let dns = NEDNSSettings(servers: ["198.18.0.2"])
+                  dns.matchDomains = [""]
+                  dns.allowFailover = false
+                  let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
+                  settings.ipv4Settings = ipv4
+                  if full || !routes.v6.isEmpty {
+                      let ipv6 = NEIPv6Settings(addresses: ["fd00:f10::1"], networkPrefixLengths: [128])
+                      var routes6: [NEIPv6Route] = []
+                      for route in routes.v6 {
+                          routes6.append(NEIPv6Route(destinationAddress: route[0], networkPrefixLength: NSNumber(value: Int(route[1]) ?? 128)))
+                      }
+                      ipv6.includedRoutes = full ? [NEIPv6Route.default()] : routes6
+                      settings.ipv6Settings = ipv6
+                  }
+                  settings.dnsSettings = dns
+                  settings.mtu = NSNumber(value: 4200)
+                  return settings
+              }
+
+              fileprivate func apply(_ json: Data) {
+                  guard !full, let routes = try? JSONDecoder().decode(Routes.self, from: json) else { return }
+                  setTunnelNetworkSettings(network(routes)) { _ in }
               }
 
               override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
@@ -4375,18 +5263,38 @@ jobs:
           void FloPacket(const uint8_t *_Nonnull data, int32_t length, flo_output _Nonnull output);
           typedef void (*flo_notice)(const char *_Nonnull title, const char *_Nonnull body);
           void FloNotice(flo_notice _Nonnull notice);
+          typedef void (*flo_wall)(const char *_Nonnull routes);
+          void FloWall(flo_wall _Nonnull wall);
           void FloFree(char *_Nonnull text);
           FIN
           cat > Engine/patch.sh <<'FIN'
           #!/bin/bash
-          # Branche FloDNS dans les sources de dnscrypt-proxy. Usage : patch.sh <dépôt dnscrypt-proxy>
+          # Branche FloDNS dans les sources de dnscrypt-proxy, avec la pile réseau gVisor pour le coupe-circuit.
+          # Usage : patch.sh <dnscrypt-proxy> <gvisor> <btree> <time>
           set -euo pipefail
           src="$1/dnscrypt-proxy"
           cp "$(dirname "$0")"/flo_*.go "$src/"
           perl -0pi -e 's/serverInfo = proxy\.serversInfo\.getOne\(\)/serverInfo = floPick(proxy)/g; s/exchangeResponse, err := handleDNSExchange\(/exchangeResponse, err := floExchange(/' "$src/proxy.go"
           test "$(grep -c 'floPick(proxy)' "$src/proxy.go")" = 2
           test "$(grep -c 'floExchange(proxy' "$src/proxy.go")" = 1
+          v="$1/vendor"
+          need="atomicbitops bits buffer context cpuid goid gohacks gomaxprocs linewriter log rand refs sleep state sync tcpip waiter"
+          for p in $need; do mkdir -p "$v/gvisor.dev/gvisor/pkg"; cp -R "$2/pkg/$p" "$v/gvisor.dev/gvisor/pkg/"; done
+          find "$v/gvisor.dev" -name '*_test.go' -delete
+          cp "$2/LICENSE" "$v/gvisor.dev/gvisor/"
+          mkdir -p "$v/github.com/google/btree" "$v/golang.org/x/time/rate"
+          cp "$3"/{btree.go,btree_generic.go,LICENSE} "$v/github.com/google/btree/"
+          cp "$4/rate/"{rate,sometimes}.go "$v/golang.org/x/time/rate/"; cp "$4/LICENSE" "$v/golang.org/x/time/"
+          add() { (cd "$1" && go mod edit -require "$2@v0.0.0"); { echo "# $2 v0.0.0"; echo "## explicit; go 1.23"; shift 2; printf '%s\n' "$@"; } >> "$v/modules.txt"; }
+          mkdir -p "$v/golang.org/x/exp/constraints"
+          printf "package constraints\n\ntype Integer interface {\n\t~int | ~int8 | ~int16 | ~int32 | ~int64 | ~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64 | ~uintptr\n}\n" > "$v/golang.org/x/exp/constraints/constraints.go"
+          add "$1" golang.org/x/exp golang.org/x/exp/constraints
+          add "$1" gvisor.dev/gvisor $(cd "$v" && find gvisor.dev -name '*.go' -exec dirname {} \; | sort -u)
+          add "$1" github.com/google/btree github.com/google/btree
+          add "$1" golang.org/x/time golang.org/x/time/rate
           FIN
+      - name: Moteur, partie 2
+        run: |
           cat > Engine/flo_engine.go <<'FIN'
           package main
 
@@ -4397,6 +5305,7 @@ jobs:
           	"errors"
           	"fmt"
           	"net"
+          	"net/netip"
           	"net/url"
           	"os"
           	"path/filepath"
@@ -4452,6 +5361,10 @@ jobs:
           type floService struct {
           	Name    string   `json:"name"`
           	Domains []string `json:"domains"`
+          	Learn   bool     `json:"learn"` // bloque aussi les adresses de ces noms
+          	Nets    []string `json:"nets"`  // réseaux propres au service
+          	Seeds   []string `json:"seeds"` // noms dont les adresses sont apprises d'avance
+          	Spare   []string `json:"spare"` // noms à garder joignables dans ces réseaux
           }
 
           type floPair struct {
@@ -4464,6 +5377,8 @@ jobs:
           	From    string   `json:"from"`
           	To      string   `json:"to"`
           	Domains []string `json:"domains"`
+
+          	Services []floService `json:"services"`
           }
 
           type floConfig struct {
@@ -4494,6 +5409,12 @@ jobs:
           	Rules            []floRule     `json:"rules"`
           	LogLevel         int           `json:"logLevel"` // voir floLevel*
           	KeepDays         int           `json:"keepDays"`
+          	MaxQueries       int           `json:"maxQueries"`
+          	KeepQueries      bool          `json:"keepQueries"` // écrit aussi les requêtes sur le disque
+          	NoBypass         bool          `json:"noBypass"`    // bloque les DNS publics et le Relais privé
+          	Full             bool          `json:"full"`        // coupe-circuit : tout le trafic passe par le moteur
+          	Known            []string      `json:"known"`       // adresses de tous les serveurs de l'utilisateur, jamais bloquées
+          	Rebind           bool          `json:"rebind"`      // refuse une adresse locale dans une réponse publique
           	FallbackSystem   bool          `json:"fallbackSystem"`
           	Port             int           `json:"port"`
           	Token            string        `json:"token"`
@@ -4547,44 +5468,56 @@ jobs:
           }
 
           type floEngine struct {
-          	cfg         floConfig
-          	proxy       *Proxy
-          	servers     []*floState
-          	timeout     time.Duration
-          	probeEvery  time.Duration
-          	mu          sync.Mutex
-          	current     int
-          	checkMu     sync.Mutex
-          	checkedAt   time.Time
-          	alive       bool
-          	announce    bool // un relais a eu lieu, première réponse à annoncer
-          	allDown     bool
-          	allDownAt   time.Time
-          	online      bool
-          	iface       string
-          	ssid        string
-          	rule        string
-          	excluded    []string
-          	started     time.Time
-          	lastQuery   time.Time
-          	lastRebuild time.Time
-          	total       int64
-          	cached      int64
-          	blocked     int64
-          	events      []floEvent
-          	details     []floEvent // niveau débogage, en mémoire seulement
-          	level       atomic.Int32
-          	queries     []floQuery
-          	samples     []floSample
-          	lists       atomic.Pointer[[]floHashList]
-          	services    []floHashList
-          	stats       *floStats
-          	recent      []floRecent
-          	lift        floLift
-          	incident    time.Time // début de la panne ou du relais en cours
-          	alerted     bool
-          	update      floUpdate
-          	stop        chan struct{}
+          	cfg          floConfig
+          	proxy        *Proxy
+          	servers      []*floState
+          	timeout      time.Duration
+          	probeEvery   time.Duration
+          	mu           sync.Mutex
+          	current      int
+          	checkMu      sync.Mutex
+          	checkedAt    time.Time
+          	alive        bool
+          	announce     bool // un relais a eu lieu, première réponse à annoncer
+          	allDown      bool
+          	allDownAt    time.Time
+          	online       bool
+          	iface        string
+          	ssid         string
+          	rule         string
+          	excluded     []string
+          	started      time.Time
+          	lastQuery    time.Time
+          	lastRebuild  time.Time
+          	total        int64
+          	cached       int64
+          	blocked      int64
+          	events       []floEvent
+          	details      []floEvent // niveau débogage, en mémoire seulement
+          	level        atomic.Int32
+          	queries      []floQuery
+          	samples      []floSample
+          	lists        atomic.Pointer[[]floHashList]
+          	guards       []floGuard
+          	wall         *floWall
+          	full         *floNet // nil sans coupe-circuit
+          	known        []netip.Addr
+          	personal     floHashList
+          	spans        []floSpan
+          	turnKind     string
+          	turnWhy      string
+          	fresh        bool // aucune période ouverte depuis le démarrage
+          	seq          int64
+          	savedSeq     int64
+          	historySaved time.Time
+          	queriesSaved time.Time
+          	stats        *floStats
+          	recent       []floRecent
+          	lift         floLift
+          	incident     time.Time // début de la panne ou du relais en cours
+          	alerted      bool
+          	update       floUpdate
+          	stop         chan struct{}
           }
 
           // Niveaux du journal, chacun ajoute au précédent.
@@ -4605,7 +5538,7 @@ jobs:
           )
 
           const (
-          	floMaxQueries = 1000
+          	floMaxQueries = 5000
           	floMaxDetails = 500
           	floMaxEvents  = 400
           	floSampleStep = 20
@@ -4785,6 +5718,7 @@ jobs:
           	q := append(make([]byte, 0, len(query)+64), query...)
           	start := time.Now()
           	if up := st.up(); up != nil {
+          		q = floPad(q)
           		id := TransactionID(q)
           		SetTransactionID(q, 0)
           		response, err := up.exchange(q, timeout)
@@ -4831,12 +5765,31 @@ jobs:
           	e := &floEngine{
           		cfg: cfg, proxy: proxy, timeout: proxy.timeout, probeEvery: 15 * time.Second,
           		online: true, started: time.Now(), stop: make(chan struct{}), stats: floLoadStats(cfg.Dir),
+          		wall: floLoadWall(cfg.Dir), fresh: true, historySaved: time.Now(), queriesSaved: time.Now(),
           	}
+          	e.cfg.NoBypass = cfg.NoBypass || cfg.Full
+          	e.cfg.FallbackSystem = cfg.FallbackSystem && !cfg.Full
+          	for _, ip := range cfg.Known {
+          		if a, err := netip.ParseAddr(ip); err == nil {
+          			e.known = append(e.known, a)
+          		}
+          	}
+          	for _, s := range cfg.Servers {
+          		for _, p := range floPrefixes(s.IPs) {
+          			e.known = append(e.known, p.Addr())
+          		}
+          	}
+          	e.personal = floServiceList(floService{Domains: cfg.Blocked})
           	if !cfg.BlockStats {
           		e.stats.dropNames()
           	}
           	for _, s := range cfg.Services {
-          		e.services = append(e.services, floServiceList(s))
+          		e.guards = append(e.guards, floNewGuard(s, nil))
+          	}
+          	for i := range cfg.Schedules {
+          		for _, s := range cfg.Schedules[i].Services {
+          			e.guards = append(e.guards, floNewGuard(s, &cfg.Schedules[i]))
+          		}
           	}
           	e.level.Store(int32(e.loadLevel()))
           	e.loadLift()
@@ -4851,9 +5804,11 @@ jobs:
           		for _, doh := range st.dohs() {
           			doh.onSwitch = func(err error, next time.Duration) {
           				if err == nil {
+          					e.turn("proto", "DoH3 répond de nouveau")
           					e.event("Protocole", st.Name+" repasse en DoH3", "DoH3 répond de nouveau")
           					return
           				}
+          				e.turn("proto", "DoH3 ne passe pas : "+floReason(err))
           				e.event("Protocole", st.Name+" continue en DoH",
           					fmt.Sprintf("DoH3 ne passe pas : %s. Nouvel essai dans %d min", floReason(err), int(next.Minutes())))
           			}
@@ -4869,23 +5824,47 @@ jobs:
           	}
           	floInstallPlugins(e)
           	e.loadEvents()
+          	e.loadQueries()
+          	e.loadHistory()
+          	e.dropLists()
           	e.loadLists()
+          	e.routes()
+          	if cfg.Full {
+          		if e.full, err = floNewNet(e); err != nil {
+          			return err
+          		}
+          	}
           	if old := flo.Swap(e); old != nil {
           		close(old.stop)
+          		if old.full != nil {
+          			old.full.close()
+          		}
           	}
           	proxy.StartProxy()
           	go e.recoverLoop()
           	go e.listLoop()
           	go e.updateLoop()
+          	go e.learnLoop()
+          	go e.wallLoop()
           	go e.serve()
+          	e.wall.changed()
           	return nil
           }
 
           func floStop() {
           	if e := flo.Swap(nil); e != nil {
           		close(e.stop)
+          		if e.full != nil {
+          			e.full.close()
+          		}
           		e.saveEvents()
+          		e.saveQueries(true)
           		e.stats.save(true)
+          		e.wall.save()
+          		e.mu.Lock()
+          		e.closeHistoryLocked()
+          		e.mu.Unlock()
+          		e.saveHistory(true)
           	}
           }
 
@@ -4904,6 +5883,10 @@ jobs:
           			for _, raw := range entry.Stamps {
           				stamp, err := stamps.NewServerStampFromString(raw)
           				if err != nil || strings.HasPrefix(stamp.ServerAddrStr, "[") {
+          FIN
+      - name: Moteur, partie 3
+        run: |
+          cat >> Engine/flo_engine.go <<'FIN'
           					continue
           				}
           				if stamp.Proto == stamps.StampProtoTypeDNSCryptRelay || stamp.Proto == stamps.StampProtoTypeODoHRelay {
@@ -4986,10 +5969,6 @@ jobs:
           // ask interroge un serveur. Sans réponse à mi-délai, le serveur est contrôlé sur une connexion neuve ; s'il est vivant,
           // l'ancienne connexion était morte et la question repart aussitôt.
           func (e *floEngine) ask(i int, st *floState, ps *PluginsState, query []byte, start time.Time) ([]byte, error) {
-          FIN
-      - name: Moteur, partie 2
-        run: |
-          cat >> Engine/flo_engine.go <<'FIN'
           	timeout := st.limit(e.timeout)
           	if st.up() == nil {
           		suspicion := time.AfterFunc(timeout/2, func() { e.check(i, start) })
@@ -5145,6 +6124,9 @@ jobs:
           		e.announce = false
           		e.eventLocked("Relais", st.Name+" prend le relais", "Première réponse en "+strconv.FormatInt(ms, 10)+" ms")
           	}
+          	if i == e.current {
+          		e.trackLocked(i)
+          	}
           	now := time.Now().Unix()
           	if n := len(e.samples); n > 0 && e.samples[n-1].Server == st.ID && now-e.samples[n-1].T < floSampleStep {
           		last := &e.samples[n-1]
@@ -5174,6 +6156,8 @@ jobs:
           		if !e.allDown {
           			e.allDown, e.incident, e.alerted = true, time.Now(), false
           			e.eventLocked("Panne", "Aucun serveur ne répond", floReason(errs[i]))
+          			e.turnLocked("down", floReason(errs[i]))
+          			e.trackLocked(-1)
           		}
           		return
           	}
@@ -5182,6 +6166,7 @@ jobs:
           		detail += ", en DoH3 et en DoH"
           	}
           	e.eventLocked("Panne", e.servers[i].Name+" ne répond plus", detail)
+          	e.turnLocked("relay", e.servers[i].Name+" ne répond plus : "+detail)
           	if e.current == e.firstLocked() || e.allDown {
           		e.incident, e.alerted = time.Now(), false
           	}
@@ -5265,6 +6250,8 @@ jobs:
           			e.watch()
           		}
           		e.stats.save(false)
+          		e.saveHistory(false)
+          		e.saveQueries(false)
           	}
           }
 
@@ -5294,6 +6281,7 @@ jobs:
           			e.incident, e.alerted = time.Time{}, false
           		}
           		e.eventLocked("Rétabli", "Retour sur "+st.Name, "3 tests réussis de suite")
+          		e.turnLocked("back", st.Name+" a réussi 3 tests de suite")
           	}
           }
 
@@ -5358,6 +6346,11 @@ jobs:
           		break
           	}
           	if changed {
+          		if iface == "none" {
+          			e.closeHistoryLocked()
+          		} else if previous != iface {
+          			e.turnLocked("network", "")
+          		}
           		detail := ""
           		if e.rule != "" {
           			detail = "Règle « " + e.rule + " »"
@@ -5374,6 +6367,9 @@ jobs:
           	}
           	reopen := e.cfg.Reopen && e.online && previous != "" && (changed || moved)
           	e.mu.Unlock()
+          	if e.full != nil && previous != "" && previous != iface {
+          		e.full.cut()
+          	}
           	e.detail("Signal réseau : "+iface, fmt.Sprintf("changement %t, nouvelle route ou réveil %t, connexions rouvertes %t", changed, moved, reopen))
           	if reopen {
           		for _, st := range e.servers {
@@ -5408,6 +6404,7 @@ jobs:
           	if level := e.level.Load(); level < floLevelMajor || level < floLevelNormal && !major {
           		return
           	}
+          	e.seq++
           	e.events = append(e.events, floEvent{T: time.Now().Unix(), Kind: kind, Title: title, Detail: detail})
           	e.trimEvents()
           	events := append([]floEvent(nil), e.events...)
@@ -5421,6 +6418,7 @@ jobs:
           	}
           	e.mu.Lock()
           	defer e.mu.Unlock()
+          	e.seq++
           	e.details = append(e.details, floEvent{T: time.Now().Unix(), Kind: "Détail", Title: title, Detail: text})
           	if len(e.details) > floMaxDetails {
           		e.details = slices.Clone(e.details[len(e.details)-floMaxDetails:])
@@ -5457,6 +6455,10 @@ jobs:
           	if level < floLevelNormal {
           		e.queries = nil
           	}
+          	if level == floLevelNone {
+          		e.spans = nil
+          	}
+          	e.seq++
           }
 
           func (e *floEngine) trimEvents() {
@@ -5486,6 +6488,10 @@ jobs:
           func (e *floEngine) loadEvents() {
           	raw, err := os.ReadFile(filepath.Join(e.cfg.Dir, "events.json"))
           	if err != nil || e.level.Load() == floLevelNone {
+          FIN
+      - name: Moteur, partie 4
+        run: |
+          cat >> Engine/flo_engine.go <<'FIN'
           		return
           	}
           	var events []floEvent
@@ -5515,11 +6521,7 @@ jobs:
           		} else if i == e.current {
           			s = "current"
           		}
-          		proto := st.proto()
-          		if doh, ok := st.up().(*floDoH); ok && doh.h3 && doh.overTCP() {
-          			proto = "DoH"
-          		}
-          		servers[i] = floServerState{ID: st.ID, State: s, Ms: int64(st.rtt), Proto: proto}
+          		servers[i] = floServerState{ID: st.ID, State: s, Ms: int64(st.rtt), Proto: st.live()}
           	}
           	var last *floEvent // dernière panne, pour l'écran État
           	for i := len(e.events) - 1; i >= 0 && last == nil; i-- {
@@ -5538,6 +6540,10 @@ jobs:
           	if floNewer(e.update.Latest, AppVersion) {
           		latest = e.update.Latest
           	}
+          	switched, switches := e.lastSwitchLocked()
+          	e.wall.mu.Lock()
+          	walled, refused := e.wall.routes, e.wall.refused
+          	e.wall.mu.Unlock()
           	var memory runtime.MemStats
           	runtime.ReadMemStats(&memory)
           	return map[string]any{
@@ -5546,6 +6552,7 @@ jobs:
           		"iface": e.iface, "ssid": e.ssid, "rule": e.rule, "allDown": e.allDown, "last": last,
           		"filterEntries": entries, "engine": AppVersion, "pausedUntil": e.lift.Until, "update": latest,
           		"first": e.servers[e.firstLocked()].ID, "level": e.level.Load(),
+          		"switches": switches, "switched": switched, "walled": walled, "refused": refused, "full": e.full != nil,
           	}
           }
 
@@ -5564,6 +6571,7 @@ jobs:
           		Domain  string    `json:"domain"`
           		Level   int       `json:"level"`
           		Minutes int       `json:"minutes"`
+          		Since   int64     `json:"since"`
           		Config  floConfig `json:"config"`
           	}
           	reply := func(v any) []byte {
@@ -5584,17 +6592,13 @@ jobs:
           		}
           		return reply(map[string]any{"ms": ms})
           	case "remote":
-          		out, err := floRemote(cmd.Port, floRequest{cmd.Token, cmd.Action, cmd.Domain, cmd.Minutes, cmd.Level})
+          		out, err := floRemote(cmd.Port, floRequest{cmd.Token, cmd.Action, cmd.Domain, cmd.Minutes, cmd.Level, cmd.Since})
           		if err != nil {
           			return reply(map[string]any{"error": err.Error()})
           		}
           		return out
           	case "latest": // demandé depuis l'appli
           		latest, err := floLatest()
-          FIN
-      - name: Moteur, partie 3
-        run: |
-          cat >> Engine/flo_engine.go <<'FIN'
           		if err != nil {
           			return reply(map[string]any{"error": floReason(err)})
           		}
@@ -5617,15 +6621,43 @@ jobs:
           		return reply(e.state())
           	case "log":
           		e.mu.Lock()
-          		defer e.mu.Unlock()
-          		return reply(map[string]any{"events": append([]floEvent{}, e.events...), "queries": append([]floQuery{}, e.queries...),
-          			"details": append([]floEvent{}, e.details...)})
-          	case "clear":
-          		e.mu.Lock()
-          		e.events, e.queries, e.recent, e.details = nil, nil, nil, nil
+          		if cmd.Since != 0 && cmd.Since == e.seq {
+          			e.mu.Unlock()
+          			return reply(map[string]any{"seq": cmd.Since, "same": true})
+          		}
+          		log := map[string]any{"events": append([]floEvent{}, e.events...), "queries": append([]floQuery{}, e.queries...),
+          			"details": append([]floEvent{}, e.details...), "seq": e.seq}
           		e.mu.Unlock()
-          		e.saveEvents()
+          		return reply(log)
+          	case "clear":
+          		e.clearLog()
           		return reply(map[string]bool{"ok": true})
+          	case "wipe": // journal, historique, statistiques et compteurs
+          		e.clearLog()
+          		e.clearHistory()
+          		e.stats.clear()
+          		e.mu.Lock()
+          		e.total, e.cached, e.blocked, e.samples = 0, 0, 0, nil
+          		e.mu.Unlock()
+          		return reply(map[string]bool{"ok": true})
+          	case "history":
+          		e.mu.Lock()
+          		spans := append([]floSpan{}, e.spans...)
+          		e.mu.Unlock()
+          		return reply(map[string]any{"spans": spans})
+          	case "clearHistory":
+          		e.clearHistory()
+          		return reply(map[string]bool{"ok": true})
+          	case "storage":
+          		return reply(e.storage())
+          	case "inspect":
+          		return reply(map[string]any{"services": e.inspect(), "noBypass": e.cfg.NoBypass})
+          	case "routes":
+          		routes := e.routes()
+          		e.wall.mu.Lock()
+          		e.wall.sent = routes
+          		e.wall.mu.Unlock()
+          		return []byte(routes)
           	case "stats":
           		return reply(e.stats.report())
           	case "clearStats":
@@ -5703,6 +6735,8 @@ jobs:
           	return e.proxy.processIncomingQuery("local_doh", e.proxy.xTransport.mainProto, query, &addr, nil, time.Now(), false)
           }
           FIN
+      - name: Moteur, partie 5
+        run: |
           cat > Engine/flo_upstream.go <<'FIN'
           package main
 
@@ -5720,10 +6754,12 @@ jobs:
           	"io"
           	"net"
           	"net/http"
+          	"slices"
           	"strconv"
           	"sync"
           	"time"
 
+          	"codeberg.org/miekg/dns"
           	"github.com/quic-go/quic-go"
           	"github.com/quic-go/quic-go/http3"
           )
@@ -6307,8 +7343,36 @@ jobs:
           	}
           	return io.ReadAll(io.LimitReader(resp.Body, int64(MaxDNSPacketSize)+1))
           }
+
+          // floPad complète la question à un multiple de 128 octets (RFC 8467) : sa taille ne trahit plus le nom demandé.
+          // Le sous-réseau du client (ECS), s'il y en a un, est retiré.
+          func floPad(query []byte) []byte {
+          	msg := dns.Msg{Data: slices.Clone(query)}
+          	if msg.Unpack() != nil {
+          		return query
+          	}
+          	msg.Pseudo = slices.DeleteFunc(msg.Pseudo, func(rr dns.RR) bool {
+          		switch rr.(type) {
+          		case *dns.SUBNET, *dns.PADDING:
+          			return true
+          		}
+          		return false
+          	})
+          	if msg.UDPSize == 0 {
+          		msg.UDPSize = uint16(MaxDNSPacketSize)
+          	}
+          	if msg.Pack() != nil {
+          		return query
+          	}
+          	size := len(msg.Data) + 4 // code et longueur de l'option
+          	out, err := addEDNS0PaddingIfNoneFound(&msg, msg.Data, (128-size%128)%128)
+          	if err != nil {
+          		return query
+          	}
+          	return out
+          }
           FIN
-      - name: Moteur, partie 4
+      - name: Moteur, partie 6
         run: |
           cat > Engine/flo_filter.go <<'FIN'
           package main
@@ -6364,6 +7428,8 @@ jobs:
           	cache := cfg.CacheSize
           	fmt.Fprintf(&b, "listen_addresses = []\nmax_clients = 250\nipv4_servers = true\nipv6_servers = true\noffline_mode = true\n")
           	fmt.Fprintf(&b, "netprobe_timeout = 0\nignore_system_dns = false\nbootstrap_resolvers = []\nlog_level = 5\n")
+          	// Une réponse vide ferait poser la question à iOS 27 par le réseau mobile, hors du tunnel.
+          	fmt.Fprintf(&b, "blocked_query_response = 'a:127.0.0.1,aaaa:::1'\n")
           	fmt.Fprintf(&b, "timeout = %d\ndnscrypt_ephemeral_keys = %t\n", max(500, cfg.TimeoutMs), cfg.Ephemeral)
           	fmt.Fprintf(&b, "block_ipv6 = %t\nblock_unqualified = %t\nblock_undelegated = %t\n", cfg.BlockIPv6, cfg.BlockUnqualified, cfg.BlockUndelegated)
           	fmt.Fprintf(&b, "cache = %t\ncache_size = %d\n", cache > 0, max(1, cache))
@@ -6613,16 +7679,7 @@ jobs:
           	if len(answer.Data) == 0 || answer.Unpack() != nil {
           		return nil
           	}
-          	var ips []netip.Addr
-          	for _, rr := range answer.Answer {
-          		switch rr := rr.(type) {
-          		case *dns.A:
-          			ips = append(ips, rr.A.Addr)
-          		case *dns.AAAA:
-          			ips = append(ips, rr.AAAA.Addr)
-          		}
-          	}
-          	return ips
+          	return floAddrs(&answer)
           }
 
           // --- Plugins ajoutés à ceux de dnscrypt-proxy
@@ -6659,11 +7716,23 @@ jobs:
           	g.queryPlugins, g.responsePlugins, g.loggingPlugins = &queries, &responses, &loggers
           }
 
-          func (e *floEngine) blockedBy(name string) string {
-          	for i := range e.services {
-          		if e.services[i].match(name) {
-          			return e.services[i].name
+          // guard rend le service bloqué en ce moment auquel ce nom appartient.
+          func (e *floEngine) guard(name string) *floGuard {
+          	now := time.Now()
+          	for i := range e.guards {
+          		if g := &e.guards[i]; g.match(name) && g.active(now) {
+          			return g
           		}
+          	}
+          	return nil
+          }
+
+          func (e *floEngine) blockedBy(name string) string {
+          	if g := e.guard(name); g != nil {
+          		return g.name
+          	}
+          	if e.cfg.NoBypass && (slices.Contains(floCanaries, name) || floPublicDNSNames.match(name)) {
+          		return floBypass
           	}
           	lists := e.lists.Load()
           	if lists == nil {
@@ -6692,6 +7761,17 @@ jobs:
           		ps.returnCode = PluginsReturnCodeSynth
           		return nil
           	}
+          	if strings.HasSuffix(ps.qName, floProbeZone) {
+          		ps.sessionData["flo_quiet"] = true
+          		ps.synthResponse = EmptyResponseFromMessage(msg)
+          		if question := msg.Question[0]; dns.RRToType(question) == dns.TypeA {
+          			header := dns.Header{Name: question.Header().Name, Class: dns.ClassINET, TTL: 1}
+          			ps.synthResponse.Answer = []dns.RR{&dns.A{Hdr: header, A: rdata.A{Addr: netip.AddrFrom4([4]byte{198, 18, 0, 2})}}}
+          		}
+          		ps.action = PluginsActionSynth
+          		ps.returnCode = PluginsReturnCodeSynth
+          		return nil
+          	}
           	p.e.mu.Lock()
           	excluded := p.e.excluded
           	p.e.mu.Unlock()
@@ -6704,14 +7784,24 @@ jobs:
           			return nil
           		}
           	}
-          	if p.e.lifted(ps.qName) {
+          	if until := p.e.lifted(ps.qName); until > 0 {
           		ps.sessionData["whitelisted"] = true // respecté aussi par les filtres de dnscrypt-proxy
+          		ps.sessionData["flo_until"] = until
           	}
           	if ps.sessionData["whitelisted"] != nil {
           		return nil
           	}
-          	if source := p.e.blockedBy(ps.qName); source != "" {
-          		floReject(ps, source)
+          	source := p.e.blockedBy(ps.qName)
+          	if source == "" {
+          		return nil
+          	}
+          	floReject(ps, source)
+          	if slices.Contains(floCanaries, ps.qName) && source == floBypass {
+          		ps.synthResponse = EmptyResponseFromMessage(msg)
+          		ps.synthResponse.Rcode = dns.RcodeNameError
+          		ps.action = PluginsActionSynth
+          	} else if g := p.e.guard(ps.qName); g != nil && g.learn {
+          		p.e.wall.ask(ps.qName, g.name)
           	}
           	return nil
           }
@@ -6750,7 +7840,10 @@ jobs:
           }
 
           func (p floResponsePlugin) Eval(ps *PluginsState, msg *dns.Msg) error {
+          	addrs := floAddrs(msg)
           	if ps.sessionData["whitelisted"] != nil {
+          		until, _ := ps.sessionData["flo_until"].(int64)
+          		p.e.wall.release(p.e.guards, addrs, until)
           		return nil
           	}
           	for _, rr := range msg.Answer {
@@ -6764,10 +7857,27 @@ jobs:
           		}
           		if source := p.e.blockedBy(target); source != "" {
           			floReject(ps, source)
+          			if g := p.e.guard(target); g != nil && g.learn {
+          				p.e.wall.hold(g.name, addrs)
+          			}
           			return nil
           		}
           	}
+          	if p.e.cfg.Rebind && !floLocalName(ps.qName) && slices.ContainsFunc(addrs, floLocalAddr) {
+          		floReject(ps, "Adresse locale dans une réponse publique")
+          		return nil
+          	}
+          	p.e.wall.release(p.e.guards, addrs, 0)
           	return nil
+          }
+
+          func floLocalAddr(a netip.Addr) bool {
+          	return a.IsPrivate() || a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsUnspecified()
+          }
+
+          func floLocalName(name string) bool {
+          	return !strings.Contains(name, ".") || slices.ContainsFunc([]string{".lan", ".local", ".home", ".internal", ".home.arpa", ".in-addr.arpa", ".ip6.arpa"},
+          		func(suffix string) bool { return strings.HasSuffix(name, suffix) })
           }
 
           func (p floLogPlugin) Eval(ps *PluginsState, msg *dns.Msg) error {
@@ -6811,10 +7921,7 @@ jobs:
           	if len(msg.Question) > 0 {
           		q.Type = dns.TypeToString[dns.RRToType(msg.Question[0])]
           	}
-          	e.queries = append(e.queries, q)
-          	if len(e.queries) > floMaxQueries {
-          		e.queries = slices.Clone(e.queries[len(e.queries)-floMaxQueries:])
-          	}
+          	e.addQueryLocked(q)
           	return nil
           }
 
@@ -6856,6 +7963,10 @@ jobs:
           	floServer
           	Desc     string `json:"desc"`
           	NoFilter bool   `json:"nofilter"`
+          FIN
+      - name: Moteur, partie 7
+        run: |
+          cat >> Engine/flo_filter.go <<'FIN'
           }
 
           func floCatalogue(path string) []floCatalogueEntry {
@@ -6917,8 +8028,6 @@ jobs:
           		}
           		s.Proto, s.Name = "DoH", host
           		u := url.URL{Scheme: "https", Host: host, Path: stamp.Path}
-          FIN
-          cat >> Engine/flo_filter.go <<'FIN'
           		if port != 0 && port != 443 {
           			u.Host = net.JoinHostPort(host, strconv.Itoa(port))
           			s.Port = port
@@ -6935,8 +8044,6 @@ jobs:
           	return s, nil
           }
           FIN
-      - name: Moteur, partie 5
-        run: |
           cat > Engine/flo_stats.go <<'FIN'
           package main
 
@@ -7224,6 +8331,7 @@ jobs:
           		e.eventLocked("Filtres", "Filtres réactivés", "")
           	}
           	e.saveLiftLocked()
+          	e.wall.changed()
           }
 
           func (e *floEngine) allow(domain string, minutes int) {
@@ -7243,20 +8351,20 @@ jobs:
           	e.saveLiftLocked()
           }
 
-          // lifted dit si les filtres sont levés pour ce nom.
-          func (e *floEngine) lifted(name string) bool {
+          // lifted rend l'heure jusqu'à laquelle les filtres sont levés pour ce nom, 0 s'ils agissent.
+          func (e *floEngine) lifted(name string) int64 {
           	e.mu.Lock()
           	defer e.mu.Unlock()
           	now := time.Now().Unix()
           	if e.lift.Until > now {
-          		return true
+          		return e.lift.Until
           	}
           	for domain, until := range e.lift.Domains {
           		if until > now && (name == domain || strings.HasSuffix(name, "."+domain)) {
-          			return true
+          			return until
           		}
           	}
-          	return false
+          	return 0
           }
 
           // --- Alertes
@@ -7465,6 +8573,1458 @@ jobs:
           	}
           }
           FIN
+      - name: Moteur, partie 8
+        run: |
+          cat > Engine/flo_wall.go <<'FIN'
+          package main
+
+          // Mur : les adresses IP des services bloqués et des DNS publics sont routées vers le tunnel, qui refuse les connexions.
+          // Bloquer le nom ne suffit pas : une appli peut garder ses adresses en réserve ou utiliser son propre DNS.
+
+          import (
+          	"encoding/binary"
+          	"encoding/json"
+          	"maps"
+          	"net/netip"
+          	"os"
+          	"path/filepath"
+          	"slices"
+          	"strconv"
+          	"strings"
+          	"sync"
+          	"sync/atomic"
+          	"time"
+
+          	"codeberg.org/miekg/dns"
+          )
+
+          const (
+          	floWallMax    = 300                // adresses apprises
+          	floWallKeep   = 7 * 24 * time.Hour // durée de vie d'une adresse apprise
+          	floSpareKeep  = 24 * time.Hour     // une adresse qui sert aussi à un nom autorisé reste joignable
+          	floSpareMax   = 60
+          	floSeenMax    = 3000
+          	floRelearn    = 10 * time.Minute
+          	floSeedsEvery = 3 * time.Hour
+          	floBypass     = "Contournement du DNS"
+          	floProbeZone  = ".flodns.example.com" // réponse locale, pour vérifier que le DNS d'iOS passe par le moteur
+          )
+
+          var (
+          	floWallGather = 2 * time.Second // regroupe les changements de routes
+          	floWallPause  = 10 * time.Second
+          )
+
+          // Réseaux partagés par des milliers de sites : jamais bloqués par adresse.
+          var floSharedNets = floPrefixes([]string{
+          	"104.16.0.0/12", "172.64.0.0/13", "162.158.0.0/15", "188.114.96.0/20", "2606:4700::/32", "2a06:98c0::/29", // Cloudflare
+          	"151.101.0.0/16", "199.232.0.0/16", "146.75.0.0/16", "2a04:4e42::/32", // Fastly
+          })
+
+          var floPublicDNS = floPrefixes([]string{
+          	"8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1", "208.67.222.222", "208.67.220.220", "94.140.14.14", "94.140.15.15",
+          	"223.5.5.5", "223.6.6.6", "119.29.29.29", "1.12.12.12", "120.53.53.53", "114.114.114.114",
+          	"2001:4860:4860::8888", "2001:4860:4860::8844", "2606:4700:4700::1111", "2606:4700:4700::1001", "2400:3200::1", "2400:3200:baba::1",
+          })
+
+          var floPublicDNSNames = floServiceList(floService{Name: floBypass, Domains: []string{
+          	"dns.google", "dns.google.com", "cloudflare-dns.com", "one.one.one.one", "dns.cloudflare.com", "doh.opendns.com", "dns.opendns.com",
+          	"dns.nextdns.io", "adguard-dns.com", "dns.adguard.com", "doh.cleanbrowsing.org", "dns.alidns.com", "doh.pub", "dot.pub", "dns.pub",
+          	"doh.360.cn", "doh.dns.sb", "dns.sb",
+          }})
+
+          // Noms qu'Apple et Mozilla consultent avant de contourner le DNS du réseau. NXDOMAIN est la réponse qu'ils attendent.
+          var floCanaries = []string{"mask.icloud.com", "mask-h2.icloud.com", "use-application-dns.net"}
+
+          func floPrefixes(list []string) []netip.Prefix {
+          	var out []netip.Prefix
+          	for _, text := range list {
+          		if p, err := netip.ParsePrefix(strings.TrimSpace(text)); err == nil {
+          			out = append(out, p.Masked())
+          		} else if a, err := netip.ParseAddr(strings.TrimSpace(text)); err == nil {
+          			out = append(out, netip.PrefixFrom(a, a.BitLen()))
+          		}
+          	}
+          	return out
+          }
+
+          func floWithin(nets []netip.Prefix, addr netip.Addr) bool {
+          	return slices.ContainsFunc(nets, func(p netip.Prefix) bool { return p.Contains(addr) })
+          }
+
+          // floCarve retire hole de p.
+          func floCarve(p, hole netip.Prefix) []netip.Prefix {
+          	if !p.Overlaps(hole) {
+          		return []netip.Prefix{p}
+          	}
+          	if hole.Bits() <= p.Bits() {
+          		return nil
+          	}
+          	bytes := p.Addr().AsSlice()
+          	bytes[p.Bits()/8] |= 0x80 >> (p.Bits() % 8)
+          	upper, _ := netip.AddrFromSlice(bytes)
+          	return append(floCarve(netip.PrefixFrom(p.Addr(), p.Bits()+1), hole), floCarve(netip.PrefixFrom(upper, p.Bits()+1), hole)...)
+          }
+
+          // floGuard bloque un service par ses noms et, s'il a des réseaux ou apprend, par ses adresses.
+          type floGuard struct {
+          	floHashList
+          	domain string
+          	wild   [][2]string // « instagram.*.fbcdn.net » : début et fin
+          	learn  bool
+          	nets   []netip.Prefix
+          	seeds  []string
+          	spare  []string
+          	when   *floSchedule // nil : en permanence
+          }
+
+          func floNewGuard(s floService, when *floSchedule) floGuard {
+          	g := floGuard{learn: s.Learn, nets: floPrefixes(s.Nets), seeds: s.Seeds, spare: s.Spare, when: when}
+          	plain := s
+          	plain.Domains = nil
+          	for _, d := range s.Domains {
+          		if head, tail, ok := strings.Cut(d, "*"); ok {
+          			g.wild = append(g.wild, [2]string{head, tail})
+          		} else {
+          			plain.Domains = append(plain.Domains, d)
+          		}
+          	}
+          	if len(plain.Domains) > 0 {
+          		g.domain = plain.Domains[0]
+          	}
+          	g.floHashList = floServiceList(plain)
+          	return g
+          }
+
+          func (g *floGuard) match(name string) bool {
+          	for _, w := range g.wild {
+          		if len(name) >= len(w[0])+len(w[1]) && strings.HasPrefix(name, w[0]) && strings.HasSuffix(name, w[1]) {
+          			return true
+          		}
+          	}
+          	return g.floHashList.match(name)
+          }
+
+          func (g *floGuard) active(now time.Time) bool { return g.when == nil || g.when.active(now) }
+
+          // active suit la même règle que les horaires de dnscrypt-proxy.
+          func (s *floSchedule) active(now time.Time) bool {
+          	if !slices.Contains(s.Days, int(now.Weekday())) {
+          		return false
+          	}
+          	minutes := func(text string) int {
+          		h, m, _ := strings.Cut(text, ":")
+          		hours, _ := strconv.Atoi(h)
+          		mins, _ := strconv.Atoi(m)
+          		return hours*60 + mins
+          	}
+          	from, to, at := minutes(s.From), minutes(s.To), now.Hour()*60+now.Minute()
+          	if from == to {
+          		return true
+          	}
+          	if from > to {
+          		return at >= from || at < to
+          	}
+          	return at >= from && at < to
+          }
+
+          type floHeld struct {
+          	Service string `json:"service"`
+          	T       int64  `json:"t"`
+          }
+
+          type floLesson struct{ name, service string }
+
+          type floWall struct {
+          	mu      sync.Mutex
+          	path    string
+          	held    map[netip.Addr]floHeld
+          	spared  map[netip.Addr]int64 // joignable jusqu'à cette heure
+          	seen    map[netip.Addr]int64 // vue dans la réponse d'un nom autorisé
+          	asked   map[string]time.Time
+          	noted   map[netip.Addr]time.Time
+          	sent    string
+          	routes  int
+          	nets    atomic.Pointer[[]netip.Prefix]
+          	refused int64
+          	queue   chan floLesson
+          	kick    chan struct{}
+          }
+
+          type floWallFile struct {
+          	Held   map[netip.Addr]floHeld `json:"held"`
+          	Spared map[netip.Addr]int64   `json:"spared"`
+          }
+
+          func floLoadWall(dir string) *floWall {
+          	w := &floWall{
+          		path: filepath.Join(dir, "adresses.json"), held: map[netip.Addr]floHeld{}, spared: map[netip.Addr]int64{},
+          		seen: map[netip.Addr]int64{}, asked: map[string]time.Time{}, noted: map[netip.Addr]time.Time{},
+          		queue: make(chan floLesson, 64), kick: make(chan struct{}, 1),
+          	}
+          	var file floWallFile
+          	if raw, err := os.ReadFile(w.path); err == nil && json.Unmarshal(raw, &file) == nil {
+          		if file.Held != nil {
+          			w.held = file.Held
+          		}
+          		if file.Spared != nil {
+          			w.spared = file.Spared
+          		}
+          	}
+          	return w
+          }
+
+          func (w *floWall) changed() {
+          	select {
+          	case w.kick <- struct{}{}:
+          	default:
+          	}
+          }
+
+          func (w *floWall) trimLocked(services map[string]bool) {
+          	now := time.Now().Unix()
+          	maps.DeleteFunc(w.held, func(_ netip.Addr, h floHeld) bool {
+          		return now-h.T > int64(floWallKeep.Seconds()) || !services[h.Service]
+          	})
+          	maps.DeleteFunc(w.spared, func(_ netip.Addr, until int64) bool { return until <= now })
+          	for len(w.held) > floWallMax {
+          		oldest, at := netip.Addr{}, int64(1<<62)
+          		for a, h := range w.held {
+          			if h.T < at {
+          				oldest, at = a, h.T
+          			}
+          		}
+          		delete(w.held, oldest)
+          	}
+          }
+
+          func (w *floWall) save() {
+          	w.mu.Lock()
+          	raw, err := json.Marshal(floWallFile{w.held, w.spared})
+          	w.mu.Unlock()
+          	if err == nil {
+          		_ = os.WriteFile(w.path, raw, 0o600)
+          	}
+          }
+
+          // ask met un nom bloqué dans la file, une fois toutes les 10 minutes au plus.
+          func (w *floWall) ask(name, service string) {
+          	w.mu.Lock()
+          	defer w.mu.Unlock()
+          	if time.Since(w.asked[name]) < floRelearn {
+          		return
+          	}
+          	select {
+          	case w.queue <- floLesson{name, service}:
+          		if len(w.asked) > 500 {
+          			clear(w.asked)
+          		}
+          		w.asked[name] = time.Now()
+          	default:
+          	}
+          }
+
+          // hold retient les adresses d'un service bloqué, sauf celles qui servent aussi ailleurs.
+          func (w *floWall) hold(service string, addrs []netip.Addr) {
+          	now := time.Now().Unix()
+          	w.mu.Lock()
+          	defer w.mu.Unlock()
+          	for _, a := range addrs {
+          		if !a.IsGlobalUnicast() || a.IsPrivate() || floWithin(floSharedNets, a) || w.spared[a] > now || now-w.seen[a] < int64(floSpareKeep.Seconds()) {
+          			continue
+          		}
+          		if _, known := w.held[a]; !known {
+          			w.changed()
+          		}
+          		w.held[a] = floHeld{service, now}
+          	}
+          }
+
+          // release rend joignables les adresses d'un nom autorisé. until vaut 0 sans limite particulière.
+          func (w *floWall) release(guards []floGuard, addrs []netip.Addr, until int64) {
+          	now := time.Now().Unix()
+          	w.mu.Lock()
+          	defer w.mu.Unlock()
+          	for _, a := range addrs {
+          		if until == 0 {
+          			if len(w.seen) >= floSeenMax {
+          				clear(w.seen)
+          			}
+          			w.seen[a] = now
+          		}
+          		_, held := w.held[a]
+          		if !held && !slices.ContainsFunc(guards, func(g floGuard) bool { return floWithin(g.nets, a) }) {
+          			continue
+          		}
+          		delete(w.held, a)
+          		if w.spared[a] <= now {
+          			w.changed()
+          		}
+          		w.spared[a] = max(w.spared[a], until, now)
+          		if until == 0 {
+          			w.spared[a] = now + int64(floSpareKeep.Seconds())
+          		}
+          	}
+          }
+
+          func floAddrs(msg *dns.Msg) []netip.Addr {
+          	var out []netip.Addr
+          	for _, rr := range msg.Answer {
+          		switch rr := rr.(type) {
+          		case *dns.A:
+          			out = append(out, rr.A.Addr)
+          		case *dns.AAAA:
+          			out = append(out, rr.AAAA.Addr)
+          		}
+          	}
+          	return out
+          }
+
+          // addresses demande les vraies adresses d'un nom au serveur chiffré, sans passer par les filtres ni le journal.
+          func (e *floEngine) addresses(name string) []netip.Addr {
+          	e.mu.Lock()
+          	st, usable := e.servers[e.current], e.online && !e.allDown
+          	e.mu.Unlock()
+          	if !usable {
+          		return nil
+          	}
+          	var out []netip.Addr
+          	for _, rrType := range []uint16{dns.TypeA, dns.TypeAAAA} {
+          		msg := dns.NewMsg(name+".", rrType)
+          		if msg == nil {
+          			return nil
+          		}
+          		msg.RecursionDesired = true
+          		msg.UDPSize = uint16(MaxDNSPacketSize)
+          		if msg.Pack() != nil {
+          			return nil
+          		}
+          		ps := NewPluginsState(e.proxy, "local_doh", nil, e.proxy.xTransport.mainProto, time.Now())
+          		ps.questionMsg = msg
+          		ps.sessionData["flo_quiet"] = true
+          		response, err := st.exchange(e.proxy, &ps, msg.Data, st.limit(e.timeout))
+          		if err != nil {
+          			continue
+          		}
+          		answer := dns.Msg{Data: response}
+          		if answer.Unpack() == nil {
+          			out = append(out, floAddrs(&answer)...)
+          		}
+          	}
+          	return out
+          }
+
+          func (e *floEngine) allowedByUser(name string) bool {
+          	return slices.ContainsFunc(floDomains(e.cfg.Allowed), func(d string) bool { return name == d || strings.HasSuffix(name, "."+d) })
+          }
+
+          func (e *floEngine) learnLoop() {
+          	timer := time.NewTimer(3 * time.Second)
+          	defer timer.Stop()
+          	for {
+          		select {
+          		case <-e.stop:
+          			return
+          		case lesson := <-e.wall.queue:
+          			e.wall.hold(lesson.service, e.addresses(lesson.name))
+          		case <-timer.C:
+          			e.mu.Lock()
+          			ready := e.online && !e.allDown && time.Since(e.lastQuery) < 2*time.Minute
+          			e.mu.Unlock()
+          			if !ready {
+          				timer.Reset(time.Minute)
+          				continue
+          			}
+          			for i := range e.guards {
+          				g := &e.guards[i]
+          				if !g.active(time.Now()) {
+          					continue
+          				}
+          				for _, name := range g.spare {
+          					if e.blockedBy(name) == "" {
+          						e.wall.release(e.guards, e.addresses(name), 0)
+          					}
+          				}
+          				for _, name := range g.seeds {
+          					if !e.allowedByUser(name) {
+          						e.wall.hold(g.name, e.addresses(name))
+          					}
+          				}
+          			}
+          			timer.Reset(floSeedsEvery)
+          		}
+          	}
+          }
+
+          // walls rend les routes à prendre, vides pendant une pause des filtres.
+          func (e *floEngine) walls() []netip.Prefix {
+          	now := time.Now()
+          	e.mu.Lock()
+          	paused := e.lift.Until > now.Unix()
+          	e.mu.Unlock()
+          	if paused {
+          		return nil
+          	}
+          	var nets []netip.Prefix
+          	strong := false // un service au moins est bloqué par ses adresses
+          	services, known := map[string]bool{}, map[string]bool{}
+          	for i := range e.guards {
+          		g := &e.guards[i]
+          		known[g.name] = true
+          		if g.active(now) {
+          			nets = append(nets, g.nets...)
+          			services[g.name] = g.learn
+          			strong = strong || g.learn || len(g.nets) > 0
+          		}
+          	}
+          	w := e.wall
+          	w.mu.Lock()
+          	w.trimLocked(known)
+          	holes := slices.Collect(maps.Keys(w.spared))
+          	slices.SortFunc(holes, func(a, b netip.Addr) int { return int(w.spared[b] - w.spared[a]) })
+          	for _, a := range holes[:min(len(holes), floSpareMax)] {
+          		bits := 32
+          		if a.Is6() {
+          			bits = 64
+          		}
+          		hole := netip.PrefixFrom(a, bits).Masked()
+          		var left []netip.Prefix
+          		for _, p := range nets {
+          			left = append(left, floCarve(p, hole)...)
+          		}
+          		nets = left
+          	}
+          	for a, h := range w.held {
+          		if services[h.Service] && !floWithin(nets, a) {
+          			nets = append(nets, netip.PrefixFrom(a, a.BitLen()))
+          		}
+          	}
+          	w.mu.Unlock()
+          	if e.cfg.NoBypass {
+          		for _, p := range floPublicDNS {
+          			// L'IPv6 n'entre dans le tunnel que si un service est bloqué.
+          			if !slices.Contains(e.known, p.Addr()) && (p.Addr().Is4() || strong || e.cfg.Full) {
+          				nets = append(nets, p)
+          			}
+          		}
+          	}
+          	slices.SortFunc(nets, func(a, b netip.Prefix) int {
+          		if c := a.Addr().Compare(b.Addr()); c != 0 {
+          			return c
+          		}
+          		return a.Bits() - b.Bits()
+          	})
+          	return slices.Compact(nets)
+          }
+
+          // floRoutes : adresse et masque en IPv4, adresse et longueur en IPv6.
+          type floRoutes struct {
+          	V4 [][2]string `json:"v4"`
+          	V6 [][2]string `json:"v6"`
+          }
+
+          func (e *floEngine) routes() string {
+          	out := floRoutes{V4: [][2]string{}, V6: [][2]string{}}
+          	nets := e.walls()
+          	for _, p := range nets {
+          		if p.Addr().Is4() {
+          			var mask [4]byte
+          			binary.BigEndian.PutUint32(mask[:], ^uint32(0)<<(32-p.Bits()))
+          			out.V4 = append(out.V4, [2]string{p.Addr().String(), netip.AddrFrom4(mask).String()})
+          		} else {
+          			out.V6 = append(out.V6, [2]string{p.Addr().String(), strconv.Itoa(p.Bits())})
+          		}
+          	}
+          	raw, _ := json.Marshal(out)
+          	e.wall.nets.Store(&nets)
+          	e.wall.mu.Lock()
+          	e.wall.routes = len(nets)
+          	e.wall.mu.Unlock()
+          	return string(raw)
+          }
+
+          var floRouter atomic.Pointer[func(routes string)]
+
+          // wallLoop envoie les routes au tunnel quand elles changent, sans jamais les envoyer en rafale.
+          func (e *floEngine) wallLoop() {
+          	ticker := time.NewTicker(time.Minute) // horaires, fins de pause et adresses expirées
+          	defer ticker.Stop()
+          	for {
+          		select {
+          		case <-e.stop:
+          			return
+          		case <-e.wall.kick:
+          			time.Sleep(floWallGather)
+          			select {
+          			case <-e.wall.kick:
+          			default:
+          			}
+          		case <-ticker.C:
+          		}
+          		send := floRouter.Load()
+          		routes := e.routes()
+          		if send == nil || e.full != nil || flo.Load() != e {
+          			continue
+          		}
+          		e.wall.mu.Lock()
+          		same := routes == e.wall.sent
+          		e.wall.sent = routes
+          		e.wall.mu.Unlock()
+          		if same {
+          			continue
+          		}
+          		e.wall.save()
+          		e.detail("Adresses bloquées", strconv.Itoa(strings.Count(routes, "[\""))+" routes")
+          		(*send)(routes)
+          		select {
+          		case <-e.stop:
+          			return
+          		case <-time.After(floWallPause):
+          		}
+          	}
+          }
+
+          // --- Paquets refusés
+
+          // floRefuse fabrique la réponse qui ferme tout de suite la connexion : RST en TCP, port injoignable en UDP.
+          func floRefuse(p []byte) (out []byte, target netip.Addr, port string) {
+          	if len(p) < 20 {
+          		return nil, target, ""
+          	}
+          	v6 := p[0]>>4 == 6
+          	head, proto, size := int(p[0]&15)*4, p[9], 4
+          	if v6 {
+          		if len(p) < 40 {
+          			return nil, target, ""
+          		}
+          		head, proto, size = 40, p[6], 16
+          	} else if p[0]>>4 != 4 || head < 20 || binary.BigEndian.Uint16(p[6:])&0x1fff != 0 {
+          		return nil, target, ""
+          	}
+          	if len(p) < head+8 {
+          		return nil, target, ""
+          	}
+          	at := 12
+          	if v6 {
+          		at = 8
+          	}
+          	source, dest := p[at:at+size], p[at+size:at+2*size]
+          	target, _ = netip.AddrFromSlice(dest)
+          	number := strconv.Itoa(int(binary.BigEndian.Uint16(p[head+2:])))
+          	var body []byte
+          	switch {
+          	case proto == 6 && len(p) >= head+20:
+          		t := p[head:]
+          		flags := t[13]
+          		if flags&4 != 0 {
+          			return nil, target, ""
+          		}
+          		body = make([]byte, 20)
+          		copy(body[0:], t[2:4])
+          		copy(body[2:], t[0:2])
+          		body[12] = 5 << 4
+          		if flags&16 != 0 {
+          			copy(body[4:], t[8:12])
+          			body[13] = 4
+          		} else {
+          			length := uint32(max(0, len(t)-int(t[12]>>4)*4)) + uint32(flags>>1&1) + uint32(flags&1)
+          			binary.BigEndian.PutUint32(body[8:], binary.BigEndian.Uint32(t[4:])+length)
+          			body[13] = 4 | 16
+          		}
+          		port = "TCP " + number
+          	case proto == 17:
+          		quote := p[:min(len(p), head+8)]
+          		if v6 {
+          			quote = p[:min(len(p), 1232)]
+          		}
+          		body = append(make([]byte, 8), quote...)
+          		body[0], body[1] = 3, 3
+          		proto = 1
+          		if v6 {
+          			body[0], body[1] = 1, 4
+          			proto = 58
+          		}
+          		port = "UDP " + number
+          	default:
+          		return nil, target, ""
+          	}
+          	if v6 {
+          		out = make([]byte, 40, 40+len(body))
+          		out[0], out[6], out[7] = 0x60, proto, 64
+          		binary.BigEndian.PutUint16(out[4:], uint16(len(body)))
+          		copy(out[8:], dest)
+          		copy(out[24:], source)
+          	} else {
+          		out = make([]byte, 20, 20+len(body))
+          		out[0], out[8], out[9] = 0x45, 64, proto
+          		binary.BigEndian.PutUint16(out[2:], uint16(20+len(body)))
+          		copy(out[12:], dest)
+          		copy(out[16:], source)
+          		binary.BigEndian.PutUint16(out[10:], floFold(floChecksum(0, out)))
+          	}
+          	sum := uint32(0)
+          	if proto != 1 { // l'ICMP d'IPv4 n'a pas de pseudo-en-tête
+          		sum = floChecksum(floChecksum(uint32(proto)+uint32(len(body)), dest), source)
+          	}
+          	field := 2
+          	if proto == 6 {
+          		field = 16
+          	}
+          	binary.BigEndian.PutUint16(body[field:], floFold(floChecksum(sum, body)))
+          	return append(out, body...), target, port
+          }
+
+          // refuse compte la connexion et l'écrit au journal, une fois par minute et par adresse.
+          func (e *floEngine) refuse(target netip.Addr, port string) {
+          	w := e.wall
+          	w.mu.Lock()
+          	w.refused++
+          	recent := time.Since(w.noted[target]) < time.Minute
+          	source := w.held[target].Service
+          	if !recent {
+          		if len(w.noted) > 500 {
+          			clear(w.noted)
+          		}
+          		w.noted[target] = time.Now()
+          	}
+          	w.mu.Unlock()
+          	if recent {
+          		return
+          	}
+          	if source == "" {
+          		source = "Adresse bloquée"
+          		for i := range e.guards {
+          			if floWithin(e.guards[i].nets, target) {
+          				source = e.guards[i].name
+          				break
+          			}
+          FIN
+          cat >> Engine/flo_wall.go <<'FIN'
+          		}
+          		if floWithin(floPublicDNS, target) {
+          			source = floBypass
+          		}
+          	}
+          	e.mu.Lock()
+          	defer e.mu.Unlock()
+          	if e.level.Load() >= floLevelNormal {
+          		e.addQueryLocked(floQuery{T: time.Now().Unix(), Name: target.String(), Type: port, Status: "blocked", Source: source})
+          	}
+          }
+
+          // inspect donne à l'appli de quoi vérifier elle-même chaque blocage.
+          type floInspection struct {
+          	Name   string `json:"name"`
+          	Domain string `json:"domain"`
+          	Addr   string `json:"addr"`
+          	Learn  bool   `json:"learn"`
+          }
+
+          func (e *floEngine) inspect() []floInspection {
+          	out := []floInspection{}
+          	e.wall.mu.Lock()
+          	defer e.wall.mu.Unlock()
+          	for i := range e.guards {
+          		g := &e.guards[i]
+          		if !g.active(time.Now()) {
+          			continue
+          		}
+          		item, at := floInspection{Name: g.name, Domain: g.domain, Learn: g.learn || len(g.nets) > 0}, int64(0)
+          		for a, h := range e.wall.held {
+          			if h.Service == g.name && a.Is4() && h.T >= at {
+          				item.Addr, at = a.String(), h.T
+          			}
+          		}
+          		out = append(out, item)
+          	}
+          	return out
+          }
+          FIN
+      - name: Moteur, partie 9
+        run: |
+          cat > Engine/flo_full.go <<'FIN'
+          package main
+
+          // Coupe-circuit : tout le trafic de l'iPhone entre dans le tunnel, puis ressort directement d'ici vers sa destination.
+          // Toute question DNS, vers n'importe quel serveur, reçoit la réponse de FloDNS. Aucun serveur intermédiaire.
+
+          import (
+          	"context"
+          	"encoding/binary"
+          	"errors"
+          	"io"
+          	"net"
+          	"net/netip"
+          	"slices"
+          	"strconv"
+          	"strings"
+          	"sync"
+          	"sync/atomic"
+          	"syscall"
+          	"time"
+
+          	"gvisor.dev/gvisor/pkg/buffer"
+          	"gvisor.dev/gvisor/pkg/tcpip"
+          	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+          	"gvisor.dev/gvisor/pkg/tcpip/header"
+          	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
+          	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+          	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
+          	"gvisor.dev/gvisor/pkg/tcpip/stack"
+          	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+          	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
+          	"gvisor.dev/gvisor/pkg/waiter"
+          )
+
+          const (
+          	floMTU      = 4200
+          	floMaxTCP   = 256
+          	floMaxUDP   = 200
+          	floTCPWait  = 10 * time.Second
+          	floUDPIdle  = time.Minute
+          	floHelloMax = 16 << 10
+          )
+
+          var floTunnelDNS = netip.AddrFrom4([4]byte{198, 18, 0, 2})
+
+          type floNet struct {
+          	e      *floEngine
+          	stack  *stack.Stack
+          	link   *channel.Endpoint
+          	output atomic.Pointer[func([]byte)]
+          	cancel context.CancelFunc
+          	tcps   atomic.Int64
+          	udps   atomic.Int64
+          	mu     sync.Mutex
+          	open   map[net.Conn]struct{}
+          	nat64  netip.Prefix // réseau mobile sans IPv4
+          }
+
+          func floNewNet(e *floEngine) (*floNet, error) {
+          	n := &floNet{e: e, open: map[net.Conn]struct{}{}, link: channel.New(512, floMTU, "")}
+          	n.stack = stack.New(stack.Options{
+          		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+          		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
+          	})
+          	sack := tcpip.TCPSACKEnabled(true)
+          	n.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &sack)
+          	// Tampons réduits : l'extension est tuée au-delà de 50 Mo.
+          	receive := tcpip.TCPReceiveBufferSizeRangeOption{Min: 4 << 10, Default: 24 << 10, Max: 32 << 10}
+          	n.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &receive)
+          	send := tcpip.TCPSendBufferSizeRangeOption{Min: 4 << 10, Default: 24 << 10, Max: 32 << 10}
+          	n.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &send)
+          	if err := n.stack.CreateNIC(1, n.link); err != nil {
+          		return nil, errors.New(err.String())
+          	}
+          	n.stack.SetPromiscuousMode(1, true)
+          	n.stack.SetSpoofing(1, true)
+          	n.stack.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}, {Destination: header.IPv6EmptySubnet, NIC: 1}})
+          	n.stack.SetTransportProtocolHandler(tcp.ProtocolNumber, tcp.NewForwarder(n.stack, 0, floMaxTCP, n.tcp).HandlePacket)
+          	n.stack.SetTransportProtocolHandler(udp.ProtocolNumber, udp.NewForwarder(n.stack, n.udp).HandlePacket)
+          	ctx, cancel := context.WithCancel(context.Background())
+          	n.cancel = cancel
+          	go func() {
+          		for {
+          			pkt := n.link.ReadContext(ctx)
+          			if pkt == nil {
+          				return
+          			}
+          			view := pkt.ToView()
+          			if output := n.output.Load(); output != nil {
+          				(*output)(view.AsSlice())
+          			}
+          			view.Release()
+          			pkt.DecRef()
+          		}
+          	}()
+          	return n, nil
+          }
+
+          func (n *floNet) close() {
+          	n.cancel()
+          	n.cut()
+          	n.link.Close()
+          	go n.stack.Close()
+          }
+
+          // cut ferme les connexions en cours : après un changement de réseau, elles sont mortes.
+          func (n *floNet) cut() {
+          	n.mu.Lock()
+          	defer n.mu.Unlock()
+          	for conn := range n.open {
+          		conn.Close()
+          	}
+          	n.nat64 = netip.Prefix{}
+          }
+
+          func (n *floNet) keep(conn net.Conn) {
+          	n.mu.Lock()
+          	defer n.mu.Unlock()
+          	n.open[conn] = struct{}{}
+          }
+
+          func (n *floNet) drop(conn net.Conn) {
+          	n.mu.Lock()
+          	delete(n.open, conn)
+          	n.mu.Unlock()
+          	conn.Close()
+          }
+
+          // inject reçoit un paquet de l'iPhone. Seuls TCP et UDP sont traités.
+          func (n *floNet) inject(packet []byte, output func([]byte)) {
+          	if len(packet) < 40 && packet[0]>>4 != 4 || len(packet) < 20 {
+          		return
+          	}
+          	if n.output.Load() == nil {
+          		n.output.Store(&output)
+          	}
+          	protocol, inner := ipv4.ProtocolNumber, packet[9]
+          	if packet[0]>>4 == 6 {
+          		protocol, inner = ipv6.ProtocolNumber, packet[6]
+          	}
+          	if inner == 1 || inner == 58 {
+          		return
+          	}
+          	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(packet)})
+          	n.link.InjectInbound(protocol, pkt)
+          	pkt.DecRef()
+          }
+
+          // barred dit si cette adresse est refusée : service bloqué, DNS public, ou DNS chiffré (port 853) d'un autre serveur.
+          func (e *floEngine) barred(target netip.AddrPort) bool {
+          	if slices.Contains(e.known, target.Addr()) {
+          		return false
+          	}
+          	if target.Port() == 853 {
+          		return true
+          	}
+          	nets := e.wall.nets.Load()
+          	return nets != nil && floWithin(*nets, target.Addr())
+          }
+
+          // barredName rend le filtre qui refuse ce nom, lu dans la connexion elle-même.
+          func (e *floEngine) barredName(name string) string {
+          	if name == "" || e.lifted(name) > 0 || e.allowedByUser(name) {
+          		return ""
+          	}
+          	if source := e.blockedBy(name); source != "" {
+          		return source
+          	}
+          	if e.personal.match(name) {
+          		return "Règle personnelle"
+          	}
+          	return ""
+          }
+
+          func (e *floEngine) hasFilters() bool {
+          	return len(e.guards) > 0 || len(e.cfg.Lists) > 0 || len(e.personal.hashes) > 0
+          }
+
+          func (n *floNet) tcp(r *tcp.ForwarderRequest) {
+          	target := r.ID().Local
+          	if n.tcps.Add(1) > floMaxTCP {
+          		n.tcps.Add(-1)
+          		r.Complete(true)
+          		return
+          	}
+          	defer n.tcps.Add(-1)
+          	var endpoint tcpip.Endpoint
+          	accept := func() *gonet.TCPConn {
+          		var queue waiter.Queue
+          		ep, err := r.CreateEndpoint(&queue)
+          		r.Complete(err != nil)
+          		if err != nil {
+          			return nil
+          		}
+          		endpoint = ep
+          		return gonet.NewTCPConn(&queue, ep)
+          	}
+          	switch {
+          	case target.Port() == 53:
+          		if conn := accept(); conn != nil {
+          			defer conn.Close()
+          			for {
+          				_ = conn.SetDeadline(time.Now().Add(floTCPWait))
+          				query, err := floReadPrefixed(conn)
+          				if err != nil {
+          					return
+          				}
+          				answer := floResolve(query)
+          				if len(answer) == 0 {
+          					return
+          				}
+          				if _, err := conn.Write(floPrefixed(answer)); err != nil {
+          					return
+          				}
+          			}
+          		}
+          		return
+          	case target.Addr() == floTunnelDNS:
+          		// iOS peut couper la boucle locale entre l'appli et l'extension : la liaison passe alors par ici.
+          		if int(target.Port()) != n.e.cfg.Port {
+          			r.Complete(true)
+          		} else if conn := accept(); conn != nil {
+          			n.e.answer(conn)
+          		}
+          		return
+          	case n.e.barred(target):
+          		r.Complete(true)
+          		n.e.refuse(target.Addr(), "TCP "+strconv.Itoa(int(target.Port())))
+          		return
+          	}
+          	out, err := n.dial("tcp", target)
+          	if err != nil {
+          		r.Complete(true)
+          		return
+          	}
+          	n.keep(out)
+          	defer n.drop(out)
+          	conn := accept()
+          	if conn == nil {
+          		return
+          	}
+          	defer conn.Close()
+          	if target.Port() == 443 && !slices.Contains(n.e.known, target.Addr()) {
+          		hello, name := floReadHello(conn)
+          		if source := n.e.barredName(name); source != "" {
+          			endpoint.Abort()
+          			n.e.refuseName(name, source)
+          			return
+          		}
+          		if len(hello) > 0 {
+          			if _, err := out.Write(hello); err != nil {
+          				endpoint.Abort()
+          				return
+          			}
+          		}
+          	}
+          	if floSplice(conn, out.(*net.TCPConn)) != nil {
+          		endpoint.Abort()
+          	}
+          }
+
+          var floBuffers = sync.Pool{New: func() any { b := make([]byte, 8<<10); return &b }}
+
+          type (
+          	floOnlyReader struct{ io.Reader }
+          	floOnlyWriter struct{ io.Writer }
+          )
+
+          func floCopy(to io.Writer, from io.Reader) error {
+          	b := floBuffers.Get().(*[]byte)
+          	defer floBuffers.Put(b)
+          	_, err := io.CopyBuffer(floOnlyWriter{to}, floOnlyReader{from}, *b)
+          	return err
+          }
+
+          type floHalf interface {
+          	net.Conn
+          	CloseWrite() error
+          }
+
+          func floSplice(a, b floHalf) error {
+          	up := make(chan error, 1)
+          	go func() {
+          		err := floCopy(b, a)
+          		if err != nil {
+          			b.Close()
+          		} else {
+          			_ = b.CloseWrite()
+          			_ = b.SetReadDeadline(time.Now().Add(10 * time.Minute))
+          		}
+          		up <- err
+          	}()
+          	err := floCopy(a, b)
+          	if err != nil {
+          		a.Close()
+          	} else {
+          		_ = a.CloseWrite()
+          		_ = a.SetReadDeadline(time.Now().Add(30 * time.Second))
+          	}
+          	if other := <-up; err == nil && !errors.Is(other, syscall.ETIMEDOUT) {
+          		var timeout net.Error
+          		if errors.As(other, &timeout) && timeout.Timeout() {
+          			return nil
+          		}
+          		return other
+          	}
+          	return err
+          }
+
+          func (n *floNet) udp(r *udp.ForwarderRequest) bool {
+          	target := r.ID().Local
+          	switch {
+          	case target.Addr().IsMulticast():
+          		return true
+          	case target.Port() == 53:
+          	case target.Addr() == floTunnelDNS:
+          		return false
+          	case n.e.barred(target):
+          		n.e.refuse(target.Addr(), "UDP "+strconv.Itoa(int(target.Port())))
+          		return false
+          	case target.Port() == 443 && n.e.hasFilters() && !slices.Contains(n.e.known, target.Addr()):
+          		return false // HTTP/3 cache le nom du site : les applis passent aussitôt en HTTP/2, où il se lit
+          	}
+          	if n.udps.Add(1) > floMaxUDP {
+          		n.udps.Add(-1)
+          		return true
+          	}
+          	var queue waiter.Queue
+          	ep, err := r.CreateEndpoint(&queue)
+          	if err != nil {
+          		n.udps.Add(-1)
+          		return false
+          	}
+          	conn := gonet.NewUDPConn(&queue, ep)
+          	go func() {
+          		defer n.udps.Add(-1)
+          		defer conn.Close()
+          		if target.Port() == 53 {
+          			n.dns(conn)
+          			return
+          		}
+          		out, err := n.dial("udp", target)
+          		if err != nil {
+          			return
+          		}
+          		n.keep(out)
+          		defer n.drop(out)
+          		var last atomic.Int64
+          		last.Store(time.Now().UnixNano())
+          		go func() {
+          			floDatagrams(out, conn, &last)
+          			out.Close()
+          		}()
+          		floDatagrams(conn, out, &last)
+          	}()
+          	return true
+          }
+
+          func (n *floNet) dns(conn net.Conn) {
+          	b := floBuffers.Get().(*[]byte)
+          	defer floBuffers.Put(b)
+          	for {
+          		_ = conn.SetReadDeadline(time.Now().Add(floTCPWait))
+          		size, err := conn.Read(*b)
+          		if err != nil {
+          			return
+          		}
+          		if size < MinDNSPacketSize {
+          			continue
+          		}
+          		if answer := floResolve(slices.Clone((*b)[:size])); len(answer) > 0 {
+          			_, _ = conn.Write(answer)
+          		}
+          	}
+          }
+
+          // floDatagrams s'arrête quand plus rien ne passe, dans aucun sens.
+          func floDatagrams(to, from net.Conn, last *atomic.Int64) {
+          	b := floBuffers.Get().(*[]byte)
+          	defer floBuffers.Put(b)
+          	for {
+          		_ = from.SetReadDeadline(time.Now().Add(floUDPIdle))
+          		size, err := from.Read(*b)
+          		if err != nil {
+          			var timeout net.Error
+          			if errors.As(err, &timeout) && timeout.Timeout() && time.Since(time.Unix(0, last.Load())) < floUDPIdle {
+          				continue
+          			}
+          			return
+          		}
+          		last.Store(time.Now().UnixNano())
+          		_, _ = to.Write((*b)[:size])
+          	}
+          }
+
+          func (n *floNet) dial(network string, target netip.AddrPort) (net.Conn, error) {
+          	dialer := net.Dialer{Timeout: floTCPWait, KeepAlive: -1}
+          	conn, err := dialer.Dial(network, target.String())
+          	if err == nil || !target.Addr().Is4() || !errors.Is(err, syscall.ENETUNREACH) && !errors.Is(err, syscall.EHOSTUNREACH) {
+          		return conn, err
+          	}
+          	addr, ok := n.translate(target.Addr())
+          	if !ok {
+          		return nil, err
+          	}
+          	return dialer.Dial(network, netip.AddrPortFrom(addr, target.Port()).String())
+          }
+
+          // translate donne l'adresse IPv6 équivalente sur un réseau mobile sans IPv4 (NAT64, RFC 7050).
+          func (n *floNet) translate(v4 netip.Addr) (netip.Addr, bool) {
+          	n.mu.Lock()
+          	prefix := n.nat64
+          	n.mu.Unlock()
+          	if !prefix.IsValid() {
+          		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+          		defer cancel()
+          		found, err := net.DefaultResolver.LookupNetIP(ctx, "ip6", "ipv4only.arpa")
+          		if err != nil || len(found) == 0 {
+          			return netip.Addr{}, false
+          		}
+          		prefix = netip.PrefixFrom(found[0], 96).Masked()
+          		n.mu.Lock()
+          		n.nat64 = prefix
+          		n.mu.Unlock()
+          	}
+          	bytes, four := prefix.Addr().As16(), v4.As4()
+          	copy(bytes[12:], four[:])
+          	return netip.AddrFrom16(bytes), true
+          }
+
+          // floReadHello lit le début d'une connexion TLS et le nom demandé. Le contenu lu est toujours rendu, pour être transmis.
+          func floReadHello(conn net.Conn) (read []byte, name string) {
+          	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+          	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
+          	chunk := make([]byte, 2048)
+          	for len(read) < floHelloMax {
+          		size, err := conn.Read(chunk)
+          		read = append(read, chunk[:size]...)
+          		if err != nil {
+          			return read, ""
+          		}
+          		if name, done := floServerName(read); done {
+          			return read, name
+          		}
+          	}
+          	return read, ""
+          }
+
+          // floServerName cherche le nom du serveur (SNI) dans un ClientHello. done est faux s'il manque des octets.
+          func floServerName(data []byte) (name string, done bool) {
+          	var hello []byte
+          	for rest := data; len(hello) < 4 || len(hello) < 4+int(hello[1])<<16+int(hello[2])<<8+int(hello[3]); {
+          		if len(rest) < 5 {
+          			return "", len(rest) > 0 && rest[0] != 22
+          		}
+          		size := int(binary.BigEndian.Uint16(rest[3:]))
+          		if rest[0] != 22 || size == 0 {
+          			return "", true
+          		}
+          		if len(rest) < 5+size {
+          			return "", false
+          		}
+          		hello = append(hello, rest[5:5+size]...)
+          		rest = rest[5+size:]
+          		if hello[0] != 1 {
+          			return "", true
+          		}
+          	}
+          	p := hello[4:]
+          	skip := func(width int) bool { // saute un champ précédé de sa longueur
+          		if len(p) < width {
+          			return false
+          		}
+          		size := 0
+          		for _, b := range p[:width] {
+          			size = size<<8 | int(b)
+          		}
+          		if len(p) < width+size {
+          			return false
+          		}
+          		p = p[width+size:]
+          		return true
+          	}
+          	if len(p) < 34 {
+          		return "", true
+          	}
+          	p = p[34:]
+          	if !skip(1) || !skip(2) || !skip(1) || len(p) < 2 {
+          		return "", true
+          	}
+          	p = p[2:]
+          	for len(p) >= 4 {
+          		kind, size := binary.BigEndian.Uint16(p), int(binary.BigEndian.Uint16(p[2:]))
+          		if len(p) < 4+size {
+          			break
+          		}
+          		if body := p[4 : 4+size]; kind == 0 && len(body) > 5 && body[2] == 0 {
+          			if length := int(binary.BigEndian.Uint16(body[3:])); len(body) >= 5+length {
+          				return strings.ToLower(strings.TrimSuffix(string(body[5:5+length]), ".")), true
+          			}
+          		}
+          		p = p[4+size:]
+          	}
+          	return "", true
+          }
+
+          // refuseName écrit au journal une connexion refusée d'après le nom qu'elle contient.
+          func (e *floEngine) refuseName(name, source string) {
+          	e.wall.mu.Lock()
+          	e.wall.refused++
+          	e.wall.mu.Unlock()
+          	e.mu.Lock()
+          	defer e.mu.Unlock()
+          	e.addRecentLocked(name, source)
+          	if e.level.Load() >= floLevelNormal {
+          		e.addQueryLocked(floQuery{T: time.Now().Unix(), Name: name, Type: "connexion", Status: "blocked", Source: source})
+          	}
+          }
+          FIN
+      - name: Moteur, partie 10
+        run: |
+          cat > Engine/flo_history.go <<'FIN'
+          package main
+
+          // Historique des bascules : quel serveur a servi, quand, avec quel protocole et pourquoi. Aucun nom de site n'y figure.
+
+          import (
+          	"encoding/json"
+          	"os"
+          	"path/filepath"
+          	"slices"
+          	"time"
+          )
+
+          const (
+          	floHistoryDays = 30
+          	floHistoryMax  = 600
+          	floHistorySave = 5 * time.Minute
+          )
+
+          type floSpan struct {
+          	T      int64  `json:"t"`
+          	End    int64  `json:"end"` // 0 : en cours
+          	Server string `json:"server"`
+          	Name   string `json:"name"`
+          	Proto  string `json:"proto"`
+          	Iface  string `json:"iface"`
+          	Kind   string `json:"kind"` // start, relay, back, proto, network, down
+          	Why    string `json:"why"`
+          }
+
+          type floHistoryFile struct {
+          	Spans []floSpan `json:"spans"`
+          	Seen  int64     `json:"seen"` // dernière heure où le moteur tournait
+          }
+
+          func (e *floEngine) historyPath() string { return filepath.Join(e.cfg.Dir, "bascules.json") }
+
+          func (e *floEngine) loadHistory() {
+          	var file floHistoryFile
+          	raw, err := os.ReadFile(e.historyPath())
+          	if err != nil || json.Unmarshal(raw, &file) != nil {
+          		return
+          	}
+          	if n := len(file.Spans); n > 0 && file.Spans[n-1].End == 0 {
+          		file.Spans[n-1].End = max(file.Seen, file.Spans[n-1].T)
+          	}
+          	e.spans = file.Spans
+          	e.trimHistory()
+          }
+
+          func (e *floEngine) trimHistory() {
+          	oldest := time.Now().AddDate(0, 0, -floHistoryDays).Unix()
+          	e.spans = slices.DeleteFunc(e.spans, func(s floSpan) bool { return s.End != 0 && s.End < oldest })
+          	if len(e.spans) > floHistoryMax {
+          		e.spans = slices.Clone(e.spans[len(e.spans)-floHistoryMax:])
+          	}
+          }
+
+          func (e *floEngine) saveHistory(force bool) {
+          	e.mu.Lock()
+          	if !force && time.Since(e.historySaved) < floHistorySave {
+          		e.mu.Unlock()
+          		return
+          	}
+          	e.historySaved = time.Now()
+          	raw, err := json.Marshal(floHistoryFile{e.spans, time.Now().Unix()})
+          	e.mu.Unlock()
+          	if err == nil {
+          		floEventsMu.Lock()
+          		defer floEventsMu.Unlock()
+          		_ = os.WriteFile(e.historyPath(), raw, 0o600)
+          	}
+          }
+
+          // live rend le protocole réellement utilisé : DoH quand DoH3 ne passe pas.
+          func (st *floState) live() string {
+          	if doh, ok := st.up().(*floDoH); ok && doh.h3 && doh.overTCP() {
+          		return "DoH"
+          	}
+          	return st.proto()
+          }
+
+          // turnLocked retient la raison de la prochaine bascule, ou complète celle qui vient d'avoir lieu.
+          func (e *floEngine) turnLocked(kind, why string) {
+          	if n := len(e.spans); n > 0 && kind == "proto" && e.spans[n-1].Kind == kind && e.spans[n-1].Why == "" && time.Now().Unix()-e.spans[n-1].T <= 5 {
+          		e.spans[n-1].Why = why
+          		go e.saveHistory(true)
+          		return
+          	}
+          	e.turnKind, e.turnWhy = kind, why
+          }
+
+          // trackLocked ouvre une période quand le serveur, le protocole ou le réseau a changé. i vaut -1 quand plus rien ne répond.
+          func (e *floEngine) trackLocked(i int) {
+          	if e.iface == "" || e.level.Load() == floLevelNone {
+          		return
+          	}
+          	now := time.Now().Unix()
+          	next := floSpan{T: now, Iface: e.iface, Kind: e.turnKind, Why: e.turnWhy}
+          	if i >= 0 {
+          		st := e.servers[i]
+          		next.Server, next.Name, next.Proto = st.ID, st.Name, st.live()
+          	}
+          	n := len(e.spans)
+          	if n > 0 {
+          		last := &e.spans[n-1]
+          		same := last.Server == next.Server && last.Proto == next.Proto && last.Iface == next.Iface
+          		if same && last.End == 0 {
+          			return
+          		}
+          		if same && now-last.End < 20 && e.fresh {
+          			last.End, e.fresh = 0, false // le moteur a seulement redémarré, après un réglage par exemple
+          			return
+          		}
+          		if last.End == 0 {
+          			last.End = now
+          		}
+          		switch {
+          		case next.Server == "":
+          			next.Kind = "down"
+          		case e.fresh:
+          			next.Kind, next.Why = "start", ""
+          		case next.Kind != "":
+          		case last.Server != next.Server:
+          			next.Kind = "relay"
+          		case last.Iface != next.Iface:
+          			next.Kind = "network"
+          		default:
+          			next.Kind = "proto"
+          		}
+          	} else if next.Server != "" {
+          		next.Kind, next.Why = "start", ""
+          	}
+          	e.fresh, e.turnKind, e.turnWhy = false, "", ""
+          	e.spans = append(e.spans, next)
+          	e.trimHistory()
+          	go e.saveHistory(true)
+          }
+
+          // closeHistory termine la période en cours : hors ligne, ou moteur arrêté.
+          func (e *floEngine) closeHistoryLocked() {
+          	if n := len(e.spans); n > 0 && e.spans[n-1].End == 0 {
+          		e.spans[n-1].End = time.Now().Unix()
+          	}
+          }
+
+          // lastSwitchLocked rend la dernière bascule entre serveurs et leur nombre sur 24 heures.
+          func (e *floEngine) lastSwitchLocked() (last *floSpan, count int) {
+          	since := time.Now().Add(-24 * time.Hour).Unix()
+          	for i := len(e.spans) - 1; i >= 0; i-- {
+          		if k := e.spans[i].Kind; k != "relay" && k != "back" {
+          			continue
+          		}
+          		if last == nil {
+          			span := e.spans[i]
+          			last = &span
+          		}
+          		if e.spans[i].T >= since {
+          			count++
+          		}
+          	}
+          	return last, count
+          }
+
+          func (e *floEngine) turn(kind, why string) {
+          	e.mu.Lock()
+          	defer e.mu.Unlock()
+          	e.turnLocked(kind, why)
+          }
+
+          func (e *floEngine) clearHistory() {
+          	e.mu.Lock()
+          	e.spans = nil
+          	e.mu.Unlock()
+          	e.saveHistory(true)
+          }
+
+          // --- Requêtes du journal
+
+          func (e *floEngine) maxQueries() int {
+          	if e.cfg.MaxQueries <= 0 {
+          		return 1000
+          	}
+          	return min(e.cfg.MaxQueries, floMaxQueries)
+          }
+
+          func (e *floEngine) addQueryLocked(q floQuery) {
+          	e.seq++
+          	e.queries = append(e.queries, q)
+          	if limit := e.maxQueries(); len(e.queries) > limit {
+          		e.queries = slices.Clone(e.queries[len(e.queries)-limit:])
+          	}
+          }
+
+          func (e *floEngine) queriesPath() string { return filepath.Join(e.cfg.Dir, "requetes.json") }
+
+          func (e *floEngine) loadQueries() {
+          	if !e.cfg.KeepQueries || e.level.Load() < floLevelNormal {
+          		_ = os.Remove(e.queriesPath())
+          		return
+          	}
+          	raw, err := os.ReadFile(e.queriesPath())
+          	if err != nil || json.Unmarshal(raw, &e.queries) != nil {
+          		return
+          	}
+          	oldest := time.Now().AddDate(0, 0, -max(1, e.cfg.KeepDays)).Unix()
+          	e.queries = slices.DeleteFunc(e.queries, func(q floQuery) bool { return q.T < oldest })
+          	e.queries = e.queries[max(0, len(e.queries)-e.maxQueries()):]
+          }
+
+          func (e *floEngine) saveQueries(force bool) {
+          	e.mu.Lock()
+          	if !e.cfg.KeepQueries || e.savedSeq == e.seq || !force && time.Since(e.queriesSaved) < floHistorySave {
+          		e.mu.Unlock()
+          		return
+          	}
+          	e.queriesSaved, e.savedSeq = time.Now(), e.seq
+          	raw, err := json.Marshal(e.queries)
+          	e.mu.Unlock()
+          	if err == nil {
+          		_ = os.WriteFile(e.queriesPath(), raw, 0o600)
+          	}
+          }
+
+          func (e *floEngine) clearLog() {
+          	e.mu.Lock()
+          	e.events, e.queries, e.recent, e.details = nil, nil, nil, nil
+          	e.seq++
+          	e.mu.Unlock()
+          	e.saveEvents()
+          	e.saveQueries(true)
+          }
+
+          // storage rend la place occupée par type de fichier, en octets.
+          func (e *floEngine) storage() map[string]int64 {
+          	out := map[string]int64{"log": 0, "history": 0, "stats": 0, "lists": 0}
+          	kinds := map[string]string{"events.json": "log", "requetes.json": "log", "bascules.json": "history", "stats.json": "stats"}
+          	files, _ := os.ReadDir(e.cfg.Dir)
+          	for _, f := range files {
+          		info, err := f.Info()
+          		if err != nil {
+          			continue
+          		}
+          		if kind := kinds[f.Name()]; kind != "" {
+          			out[kind] += info.Size()
+          		} else if ok, _ := filepath.Match("liste-*", f.Name()); ok {
+          			out["lists"] += info.Size()
+          		}
+          	}
+          	return out
+          }
+
+          // dropLists efface les fichiers des listes qui ne sont plus actives.
+          func (e *floEngine) dropLists() {
+          	files, _ := filepath.Glob(filepath.Join(e.cfg.Dir, "liste-*"))
+          	for _, path := range files {
+          		if !slices.ContainsFunc(e.cfg.Lists, func(l floList) bool { return e.listPath(l) == path }) {
+          			_ = os.Remove(path)
+          		}
+          	}
+          }
+          FIN
           cat > Engine/flo_packet.go <<'FIN'
           package main
 
@@ -7530,6 +10090,16 @@ jobs:
           func floHandlePacket(packet []byte, output func([]byte)) {
           	query, wrap := floParse(packet)
           	if len(query) < MinDNSPacketSize {
+          		if e := flo.Load(); e != nil && e.full != nil {
+          			e.full.inject(packet, output)
+          			return
+          		}
+          		if out, target, port := floRefuse(packet); out != nil {
+          			output(out)
+          			if e := flo.Load(); e != nil {
+          				e.refuse(target, port)
+          			}
+          		}
           		return
           	}
           	go func() {
@@ -7545,8 +10115,6 @@ jobs:
           	}()
           }
           FIN
-      - name: Moteur, partie 6
-        run: |
           cat > Engine/flo_link.go <<'FIN'
           package main
 
@@ -7572,6 +10140,7 @@ jobs:
           	Domain  string `json:"domain"`
           	Minutes int    `json:"minutes"`
           	Level   int    `json:"level"`
+          	Since   int64  `json:"since"`
           }
 
           func floWriteFrame(w io.Writer, data []byte) error {
@@ -7639,8 +10208,8 @@ jobs:
           		return
           	}
           	switch request.Action {
-          	case "state", "log", "clear", "stats", "clearStats", "recent", "pause", "allow", "level":
-          		command, err := json.Marshal(map[string]any{"cmd": request.Action, "domain": request.Domain, "minutes": request.Minutes, "level": request.Level})
+          	case "state", "log", "clear", "stats", "clearStats", "recent", "pause", "allow", "level", "wipe", "history", "clearHistory", "storage", "inspect":
+          		command, err := json.Marshal(map[string]any{"cmd": request.Action, "domain": request.Domain, "minutes": request.Minutes, "level": request.Level, "since": request.Since})
           		if err == nil {
           			_ = floWriteFrame(conn, floCommand(command))
           		}
@@ -7649,7 +10218,10 @@ jobs:
 
           // floRemote interroge, depuis l'appli, le moteur qui tourne dans l'extension.
           func floRemote(port int, request floRequest) ([]byte, error) {
-          	conn, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 2*time.Second)
+          	conn, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), time.Second)
+          	if err != nil { // boucle locale coupée par le coupe-circuit : on passe par le tunnel
+          		conn, err = net.DialTimeout("tcp4", net.JoinHostPort(floTunnelDNS.String(), strconv.Itoa(port)), time.Second)
+          	}
           	if err != nil {
           		return nil, err
           	}
@@ -7673,6 +10245,8 @@ jobs:
           #include <stdlib.h>
           typedef void (*flo_output)(const uint8_t *data, int32_t length);
           typedef void (*flo_notice)(const char *title, const char *body);
+          typedef void (*flo_wall)(const char *routes);
+          static inline void flo_route(flo_wall f, const char *routes) { f(routes); }
           static inline void flo_tell(flo_notice f, const char *title, const char *body) { f(title, body); }
           static inline void flo_call(flo_output f, const uint8_t *data, int32_t length) { f(data, length); }
           */
@@ -7712,6 +10286,18 @@ jobs:
           		C.flo_tell(notice, t, b)
           	}
           	floNotice.Store(&send)
+          }
+
+          // FloWall donne la fonction qui applique les routes. Les routes en cours se lisent avec la commande « routes ».
+          //
+          //export FloWall
+          func FloWall(wall C.flo_wall) {
+          	send := func(routes string) {
+          		text := C.CString(routes)
+          		defer C.free(unsafe.Pointer(text))
+          		C.flo_route(wall, text)
+          	}
+          	floRouter.Store(&send)
           }
 
           //export FloFree
@@ -7838,7 +10424,11 @@ jobs:
           git clone --quiet --depth 1 --branch "$version" https://github.com/DNSCrypt/dnscrypt-proxy dnscrypt-proxy
           git clone --quiet --depth 1 https://github.com/DNSCrypt/dnscrypt-resolvers dnscrypt-resolvers
           cp dnscrypt-resolvers/v3/public-resolvers.md dnscrypt-resolvers/v3/relays.md dnscrypt-resolvers/v3/odoh-relays.md Resources/
-          bash Engine/patch.sh dnscrypt-proxy
+          fetch() { git init --quiet "$1" && git -C "$1" fetch --quiet --depth 1 "https://github.com/$2" "$3" && git -C "$1" checkout --quiet FETCH_HEAD; }
+          fetch gvisor google/gvisor 07529b78c8cbbf55439a6362d2fa3863cce2a241
+          fetch btree google/btree aeba20f7a1e1315badec4eca4fdc9f754f5f880a
+          fetch time golang/time fb013b3d305a26f5ef5350a6eaffc7c87a200383
+          bash Engine/patch.sh dnscrypt-proxy "$PWD/gvisor" "$PWD/btree" "$PWD/time"
           (cd dnscrypt-proxy && find . -maxdepth 6 -iname 'LICENSE*' | sort | while read -r f; do echo "== $f"; cat "$f"; echo; done) > Resources/licences.txt
       - uses: actions/setup-go@v7
         with:
