@@ -22,7 +22,7 @@ jobs:
           settings:
             base:
               SWIFT_VERSION: "5.0"
-              MARKETING_VERSION: "0.6.0"
+              MARKETING_VERSION: "0.6.1"
               CURRENT_PROJECT_VERSION: "1"
               TARGETED_DEVICE_FAMILY: "1"
               SWIFT_OBJC_BRIDGING_HEADER: Engine/Bridge.h
@@ -51,6 +51,8 @@ jobs:
                   CFBundleShortVersionString: $(MARKETING_VERSION)
                   CFBundleVersion: $(CURRENT_PROJECT_VERSION)
                   FloEngineVersion: $(FLO_ENGINE)
+                  UIBackgroundModes: [fetch]
+                  BGTaskSchedulerPermittedIdentifiers: [app.flodns.reprise]
                   UILaunchScreen: {}
                   NSFaceIDUsageDescription: Verrouiller le journal, les filtres et les réglages de FloDNS.
                   UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
@@ -97,6 +99,11 @@ jobs:
                           .tint(Color.flo)
                           .task { await store.observe() }
                   }
+                  .backgroundTask(.appRefresh(Store.resumeTask)) {
+                      await Store.shared.ready()
+                      await Store.shared.scheduleResume()
+                      await Store.shared.resume()
+                  }
               }
           }
 
@@ -124,7 +131,10 @@ jobs:
                   }
                   .onChange(of: store.settings) { store.settingsChanged() }
                   .onChange(of: phase) {
-                      if phase == .background { store.relock() }
+                      if phase == .background {
+                          store.relock()
+                          store.scheduleResume()
+                      }
                   }
                   .task(id: phase) {
                       if phase == .active { await store.poll() }
@@ -165,6 +175,20 @@ jobs:
               func perform() async throws -> some IntentResult & ProvidesDialog {
                   try await setProtection(true)
                   return .result(dialog: "FloDNS est activé.")
+              }
+          }
+
+          struct ResumeIntentAfterVPN: AppIntent {
+              static let title: LocalizedStringResource = "Reprendre après un autre VPN"
+              static let description = IntentDescription("Réactive FloDNS si un autre VPN l'avait remplacé et qu'il est coupé. Sinon, ne fait rien.")
+
+              @MainActor
+              func perform() async throws -> some IntentResult {
+                  let store = Store.shared
+                  await store.ready()
+                  await store.resume()
+                  if let message = store.error { throw Problem(message: message) }
+                  return .result()
               }
           }
 
@@ -1317,6 +1341,7 @@ jobs:
                               .padding(.horizontal, 12)
                               if let error = store.error { problem(error) }
                               if store.isOn, store.settings.mode == .native, !store.nativeActivated { nativeHelp }
+                              if store.isOn, store.settings.mode == .relay, store.settings.backup, !store.nativeActivated { backupHelp }
                               if store.settings.mode == .relay {
                                   ServerChain().padding(.vertical, 6)
                                   LatencyCard()
@@ -1367,6 +1392,16 @@ jobs:
                   Card {
                       Text("Dernière étape dans iOS").font(.headline)
                       Text("Ouvrir Réglages, puis Général, VPN et gestion de l'appareil, DNS, et choisir FloDNS.")
+                          .foregroundStyle(.secondary)
+                          .padding(.top, 4)
+                  }
+              }
+
+              private var backupHelp: some View {
+                  Card {
+                      Text("DNS de secours à activer").font(.headline)
+                      Text(store.backupError.map { "Refusé par iOS : \($0)" }
+                          ?? "Ouvrir Réglages, puis Général, VPN et gestion de l'appareil, DNS, et choisir FloDNS. À faire une fois. iOS remettra ainsi ce DNS seul après la coupure d'un autre VPN.")
                           .foregroundStyle(.secondary)
                           .padding(.top, 4)
                   }
@@ -3162,7 +3197,10 @@ jobs:
                       } header: {
                           Text("Mode")
                       }
-                      if store.settings.mode == .relay { killSwitch }
+                      if store.settings.mode == .relay {
+                          killSwitch
+                          backup
+                      }
                       failover
                       privacy
                       access
@@ -3243,6 +3281,19 @@ jobs:
                       Text("Étanchéité")
                   } footer: {
                       Text("Avec le coupe-circuit, tout le trafic de l'iPhone traverse FloDNS avant de rejoindre directement sa destination, sans serveur intermédiaire. Toute question DNS envoyée ailleurs est reprise par les serveurs choisis, et si le tunnel tombe, Internet est coupé. Il consomme plus de batterie. Le couper avant d'installer une mise à jour, sinon iOS peut perdre tout accès à Internet jusqu'au redémarrage. Il ne s'applique pas sur les réseaux où une règle arrête FloDNS.")
+                  }
+              }
+
+              private var backup: some View {
+                  @Bindable var store = store
+                  return Section {
+                      Toggle(isOn: $store.settings.backup) {
+                          Described(title: "DNS de secours", detail: "Le DNS natif d'iOS sert après la coupure d'un autre VPN", symbol: "lifepreserver")
+                      }
+                  } header: {
+                      Text("Autre VPN")
+                  } footer: {
+                      Text("Un autre VPN désactive le tunnel de FloDNS. Une fois ce VPN coupé, iOS utilise le premier serveur DoH ou DoT actif, avec les mêmes règles de réseau mais sans filtres ni journal, jusqu'à la reprise du tunnel. À activer une fois dans Réglages, Général, VPN et gestion de l'appareil, DNS.")
                   }
               }
 
@@ -3822,6 +3873,8 @@ jobs:
               /// Coupe-circuit : tout le trafic passe par le tunnel, et rien ne sort sans lui.
               var killSwitch = false
               var noBypass = true
+              /// DNS natif d'iOS, qui sert quand le tunnel a été remplacé par un autre VPN puis que celui-ci se coupe.
+              var backup = true
               var rebind = false
               var hideScreen = true
               var cacheSize = 4096
@@ -3952,7 +4005,8 @@ jobs:
                   // Le niveau du journal se change sans redémarrer le tunnel.
                   var target = other.engine
                   target.logLevel = logLevel.rawValue
-                  return mode != other.mode || rules != other.rules || applyByDefault != other.applyByDefault || engine != target
+                  return mode != other.mode || rules != other.rules || applyByDefault != other.applyByDefault || backup != other.backup
+                      || engine != target
               }
 
               var blocksServices: Bool {
@@ -4132,6 +4186,13 @@ jobs:
 
               var tunnelRules: [NEOnDemandRule] { rules.map(\.tunnelRule) + [fallbackRule] }
               var nativeRules: [NEOnDemandRule] { rules.map(\.nativeRule) + [fallbackRule] }
+
+              /// Met le DNS natif en sommeil sans perdre son activation dans Réglages.
+              static var pausedRules: [NEOnDemandRule] {
+                  let rule = NEOnDemandRuleDisconnect()
+                  rule.interfaceTypeMatch = .any
+                  return [rule]
+              }
           }
 
           extension Server {
@@ -4153,6 +4214,7 @@ jobs:
       - name: Appli, partie 13
         run: |
           cat > App/Store.swift <<'FIN'
+          import BackgroundTasks
           import Foundation
           import LocalAuthentication
           import Network
@@ -4396,6 +4458,7 @@ jobs:
           final class Store {
               /// Partagé avec les raccourcis, qui peuvent s'exécuter sans écran.
               static let shared = Store()
+              nonisolated static let resumeTask = "app.flodns.reprise"
 
               var settings = AppSettings.load()
               var error: String?
@@ -4403,6 +4466,10 @@ jobs:
               private(set) var isOn = false
               private(set) var isBusy = false
               private(set) var nativeActivated = false
+              /// Vrai quand iOS a désactivé FloDNS au profit d'un autre VPN.
+              private(set) var isReplaced = false
+              private(set) var hasOtherVPN = false
+              private(set) var backupError: String?
               private(set) var state: EngineState?
               private(set) var log = EngineLog()
               private(set) var stats: EngineStats?
@@ -4427,6 +4494,12 @@ jobs:
               private let tunnelID = Bundle.main.builtInPlugInsURL
                   .flatMap { Bundle(url: $0.appendingPathComponent("Tunnel.appex")) }?
                   .bundleIdentifier
+
+              /// Choix de l'utilisateur, conservé même quand iOS désactive FloDNS.
+              private var wanted: Bool {
+                  get { UserDefaults.standard.bool(forKey: "wanted") }
+                  set { UserDefaults.standard.set(newValue, forKey: "wanted") }
+              }
 
               var isConnected: Bool { status == .connected }
 
@@ -4463,13 +4536,16 @@ jobs:
                       return isRelayed ? "Protégé par le relais" : "Protégé"
                   case .connecting, .reasserting: return "Connexion…"
                   case .disconnecting: return "Arrêt…"
-                  default: return "En pause sur ce réseau"
+                  default:
+                      if isReplaced { return hasOtherVPN ? "Un autre VPN est actif" : "Reprise…" }
+                      return "En pause sur ce réseau"
                   }
               }
 
               var statusDetail: String {
                   if !isOn { return "Toucher le cercle pour activer" }
                   if settings.mode == .native { return settings.nativeServer?.shortLabel ?? "Aucun serveur DoH ou DoT actif" }
+                  if isReplaced { return hasOtherVPN ? "FloDNS reprendra une fois ce VPN coupé" : "L'autre VPN est coupé" }
                   if status == .disconnected || status == .invalid { return "D'après les règles de réseau" }
                   guard isConnected else { return settings.activeServers.first?.shortLabel ?? "" }
                   if let linkError { return "État du moteur illisible : \(linkError)" }
@@ -4511,16 +4587,21 @@ jobs:
                       link = (config.port, config.token)
                   }
                   await loadNative()
+                  let hasNative = NEDNSSettingsManager.shared().dnsSettings != nil
+                  if UserDefaults.standard.object(forKey: "wanted") == nil {
+                      wanted = settings.mode == .native ? hasNative : manager?.isOnDemandEnabled ?? false
+                  }
                   if settings.mode == .native {
-                      isOn = NEDNSSettingsManager.shared().dnsSettings != nil
-                  } else {
-                      isOn = manager.map { $0.isEnabled && $0.isOnDemandEnabled } ?? false
+                      isOn = wanted && hasNative
+                  } else if let manager {
+                      isReplaced = wanted && !manager.isEnabled
+                      isOn = isReplaced || (manager.isEnabled && manager.isOnDemandEnabled)
                   }
                   applied = isOn ? settings : nil
                   statusChanged()
                   // Après une mise à jour, le tunnel doit recevoir une configuration au nouveau format.
                   let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String
-                  if isOn, UserDefaults.standard.string(forKey: "build") != build { await toggle(true) }
+                  if isOn, !isReplaced, UserDefaults.standard.string(forKey: "build") != build { await toggle(true) }
                   UserDefaults.standard.set(build, forKey: "build")
               }
 
@@ -4577,22 +4658,78 @@ jobs:
                       try await stopTunnel()
                       try await saveNative()
                   } else {
-                      try await removeNative()
-                      try await saveTunnel()
+                      if !settings.backup { try await removeNative() }
+                      do {
+                          try await saveTunnel()
+                      } catch where NEDNSSettingsManager.shared().dnsSettings != nil {
+                          // iOS peut refuser un VPN et un DNS natif dans la même appli (forum Apple 674464) : le tunnel passe d'abord.
+                          try await removeNative()
+                          try await saveTunnel()
+                          settings.backup = false
+                      }
+                      if settings.backup { await saveBackup(paused: false) }
                   }
                   isOn = true
+                  isReplaced = false
+                  wanted = true
                   applied = settings
               }
 
               private func turnOff() async throws {
                   try await stopTunnel()
-                  try await removeNative()
+                  if settings.mode == .relay, settings.backup, NEDNSSettingsManager.shared().dnsSettings != nil {
+                      await saveBackup(paused: true)
+                  } else {
+                      try await removeNative()
+                  }
                   isOn = false
+                  isReplaced = false
+                  wanted = false
                   applied = nil
+              }
+
+              // MARK: Reprise après un autre VPN
+
+              /// iOS n'évalue plus les règles d'une configuration désactivée par un autre VPN : seule l'appli peut la réactiver.
+              func resume() async {
+                  guard isOn, !isBusy, settings.mode == .relay, let manager else { return }
+                  do { try await manager.loadFromPreferences() } catch { return }
+                  guard !isBusy, manager.protocolConfiguration != nil else { return }
+                  isReplaced = !manager.isEnabled
+                  hasOtherVPN = Self.findOtherVPN()
+                  guard isReplaced, !hasOtherVPN, error == nil else { return }
+                  // Un VPN en cours de connexion n'a pas encore d'adresse.
+                  try? await Task.sleep(for: .seconds(4))
+                  hasOtherVPN = Self.findOtherVPN()
+                  guard !Task.isCancelled, isOn, isReplaced, !isBusy, !hasOtherVPN else { return }
+                  await toggle(true)
+              }
+
+              /// iOS choisit l'heure du réveil, au plus tôt dans 15 minutes.
+              func scheduleResume() {
+                  guard isOn, settings.mode == .relay else { return }
+                  let request = BGAppRefreshTaskRequest(identifier: Self.resumeTask)
+                  request.earliestBeginDate = Date(timeIntervalSinceNow: 900)
+                  try? BGTaskScheduler.shared.submit(request)
+              }
+
+              /// Les tunnels internes d'iOS n'ont pas d'adresse IPv4. FloDNS étant désactivé, un utun en IPv4 est un autre VPN.
+              private nonisolated static func findOtherVPN() -> Bool {
+                  var list: UnsafeMutablePointer<ifaddrs>?
+                  guard getifaddrs(&list) == 0 else { return true }
+                  defer { freeifaddrs(list) }
+                  var next = list
+                  while let item = next?.pointee {
+                      next = item.ifa_next
+                      guard let address = item.ifa_addr, address.pointee.sa_family == sa_family_t(AF_INET) else { continue }
+                      if String(cString: item.ifa_name).hasPrefix("utun") { return true }
+                  }
+                  return false
               }
 
               private func saveTunnel() async throws {
                   let manager = self.manager ?? NETunnelProviderManager()
+                  try? await manager.loadFromPreferences()
                   var engine = settings.engine
                   engine.port = Int.random(in: 49152...65000)
                   engine.token = UUID().uuidString + UUID().uuidString
@@ -4635,20 +4772,32 @@ jobs:
 
               private func stopTunnel() async throws {
                   guard let manager else { return }
+                  // Sans relecture, enregistrer un ancien état réactiverait FloDNS et couperait l'autre VPN.
+                  try? await manager.loadFromPreferences()
                   manager.isOnDemandEnabled = false
                   try await manager.saveToPreferences()
                   try await manager.loadFromPreferences()
                   manager.connection.stopVPNTunnel()
               }
 
-              private func saveNative() async throws {
+              private func saveBackup(paused: Bool) async {
+                  do {
+                      try await saveNative(paused: paused)
+                      backupError = nil
+                  } catch {
+                      backupError = Self.describe(error)
+                      try? await removeNative()
+                  }
+              }
+
+              private func saveNative(paused: Bool = false) async throws {
                   guard let server = settings.nativeServer, let dns = server.nativeSettings else {
                       throw Self.failure("Le mode natif d'iOS demande un serveur DoH ou DoT actif.")
                   }
                   let native = NEDNSSettingsManager.shared()
                   native.localizedDescription = "FloDNS, \(server.name)"
                   native.dnsSettings = dns
-                  native.onDemandRules = settings.nativeRules
+                  native.onDemandRules = paused ? AppSettings.pausedRules : settings.nativeRules
                   do {
                       try await native.saveToPreferences()
                   } catch let error as NSError where error.domain == "NEConfigurationErrorDomain" && error.code == 9 {
@@ -4674,7 +4823,7 @@ jobs:
                   settings.switchProfile(to: profile.id)
                   settings.save()
                   pending?.cancel()
-                  if isOn, needsApply { await toggle(true) }
+                  if isOn, !isReplaced, needsApply { await toggle(true) }
               }
 
               /// Enregistre, puis applique les changements une fois l'utilisateur arrêté de modifier.
@@ -4685,10 +4834,10 @@ jobs:
               func settingsChanged() {
                   settings.save()
                   pending?.cancel()
-                  guard isOn, needsApply else { return }
+                  guard isOn, !isReplaced, needsApply else { return }
                   pending = Task {
                       try? await Task.sleep(for: .seconds(2))
-                      guard !Task.isCancelled, isOn, needsApply else { return }
+                      guard !Task.isCancelled, isOn, !isReplaced, needsApply else { return }
                       await toggle(true)
                   }
               }
@@ -4697,10 +4846,10 @@ jobs:
 
               func poll() async {
                   while !Task.isCancelled {
-                      if settings.mode == .native {
-                          await loadNative()
-                      } else {
-                          await refresh()
+                      if let status = manager?.connection.status, status != self.status { statusChanged() }
+                      if settings.mode == .native || settings.backup { await loadNative() }
+                      if settings.mode == .relay {
+                          if isConnected { await refresh() } else { await resume() }
                       }
                       try? await Task.sleep(for: .seconds(2))
                   }
